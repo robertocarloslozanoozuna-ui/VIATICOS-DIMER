@@ -40,11 +40,11 @@ export function buildDocumentStoragePath(folio: string, documentId: string, orig
   return `${cleanFolio}/${cleanId}/${sanitizeStorageName(originalName)}`;
 }
 
-export async function createSignedUpload(path: string) {
+export async function createSignedUpload(path: string, upsert = true) {
   const { data, error } = await supabase
     .storage
     .from(DOCUMENTS_BUCKET)
-    .createSignedUploadUrl(path, { upsert: true });
+    .createSignedUploadUrl(path, { upsert });
 
   if (error || !data?.token) {
     throw new Error(error?.message || 'No fue posible generar la autorización de carga del documento.');

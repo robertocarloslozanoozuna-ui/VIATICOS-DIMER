@@ -54,6 +54,7 @@ import type {
   ExpenseDocumentAnalysis,
   ExpenseRefund,
   ExcelAuditSummary,
+  ExpenseExcelReport,
 } from '../types';
 import { authFetch } from '../utils/apiHelper';
 import { computeExpenseBalances } from '../utils/expenseCalculations';
@@ -63,6 +64,7 @@ import { ExcelExpensesImporter } from './ExcelExpensesImporter';
 import RefundReceiptModal from './RefundReceiptModal';
 import { downloadRefundReceiptPdf } from '../utils/refundReceiptPdf';
 import { summarizeDocumentTotals } from '../utils/documentTotals';
+import { activeExcelReports, excelDeclaredTotal, excelReportsRevision, isSameExcel, excelPeriodsOverlap } from '../utils/excelReports';
 
 type DraftAutosaveSnapshot = {
   folio: string;
@@ -71,6 +73,7 @@ type DraftAutosaveSnapshot = {
   pendingFiscalXmls: ExpenseFileAttachment[];
   originalExcelFile: ExpenseFileAttachment | null;
   excelAuditSummary: ExcelAuditSummary | null;
+  excelReports: ExpenseExcelReport[];
   notes: string;
   refund?: ExpenseRefund;
 };
@@ -97,6 +100,7 @@ function getDraftSnapshotSignature(snapshot: DraftAutosaveSnapshot): string {
     pendingFiscalXmls: snapshot.pendingFiscalXmls || [],
     originalExcelFile: snapshot.originalExcelFile || null,
     excelAuditSummary: snapshot.excelAuditSummary || null,
+    excelReports: snapshot.excelReports || [],
     notes: snapshot.notes || '',
     refund: snapshot.refund || null,
   })) || '';
@@ -226,6 +230,9 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
   // Original Excel Report File and Audit Summary
   const [originalExcelFile, setOriginalExcelFile] = useState<ExpenseFileAttachment | null>(null);
   const [excelAuditSummary, setExcelAuditSummary] = useState<ExcelAuditSummary | null>(null);
+  const [excelReports, setExcelReports] = useState<ExpenseExcelReport[]>([]);
+  const excelBaseRevisionRef = useRef('[]');
+  const excelMutationInFlightRef = useRef(false);
 
   // Finanzas Accounting Closure
   const [showFinalizeAccountingModal, setShowFinalizeAccountingModal] = useState<boolean>(false);
@@ -382,6 +389,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
         pendingFiscalXmls: initialVerification?.pendingFiscalXmls || [],
         originalExcelFile: initialVerification?.originalExcelFile || null,
         excelAuditSummary: initialVerification?.excelAuditSummary || null,
+        excelReports: initialVerification?.excelReports || [],
         notes: initialVerification?.notes || '',
         refund: initialVerification?.refund || undefined,
       };
@@ -392,6 +400,8 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
         signature: getDraftSnapshotSignature(initialDraftSnapshot),
       };
 
+      excelBaseRevisionRef.current = excelReportsRevision(initialDraftSnapshot.excelReports);
+      setExcelReports(initialDraftSnapshot.excelReports);
       setLoadedRequest(data.request);
       setVerification(initialVerification);
       setCanEdit(Boolean(data.canEdit));
@@ -403,6 +413,8 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
         setSupportFiles(lightweightAttachments(data.verification.supportFiles));
         setOriginalExcelFile(data.verification.originalExcelFile || null);
         setExcelAuditSummary(data.verification.excelAuditSummary || null);
+      setExcelReports(data.verification.excelReports || []);
+      excelBaseRevisionRef.current = excelReportsRevision(data.verification.excelReports || []);
         setNotes(data.verification.notes || '');
         if (data.verification.refund) {
           setRefund(data.verification.refund);
@@ -771,13 +783,11 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
   );
 
   // Mantiene separados el total declarado en Excel, las partidas actuales y el respaldo documental.
-  const hasExcelReference = Boolean(excelAuditSummary);
-  const totalReportadoExcel = hasExcelReference
-    ? Number(excelAuditSummary?.totalExcel ?? 0) || 0
-    : null;
+  const totalReportadoExcel = excelDeclaredTotal(excelAuditSummary, excelReports);
+  const hasExcelReference = totalReportadoExcel !== null;
   const totalGastosRegistrados = Number(totalExpenses) || 0;
   const excelVsRegisteredDifference = hasExcelReference
-    ? Number(((Number(excelAuditSummary?.totalExcel ?? 0) || 0) - totalGastosRegistrados).toFixed(2))
+    ? Number(((totalReportadoExcel ?? 0) - totalGastosRegistrados).toFixed(2))
     : 0;
   const hasExcelExpensesMismatch = hasExcelReference && Math.abs(excelVsRegisteredDifference) > 0.01;
   // La conciliación documental compara los comprobantes con las partidas vigentes, no con el total original de Excel.
@@ -788,7 +798,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
   const hasExcessDocumentAmount = documentReconciliationDifference < -0.01;
   const hasUnconfirmedDocuments = documentTotals.pendingDocumentCount > 0 || documentTotals.withoutTotalCount > 0 || documentTotals.errorCount > 0;
   const isFullyReconciled = isDocumentReconciliationExact && !hasUnconfirmedDocuments && !hasExcelExpensesMismatch;
-  const hasReconciliationData = Boolean(excelAuditSummary || items.length > 0 || supportFiles.length > 0 || pendingFiscalXmls.length > 0);
+  const hasReconciliationData = Boolean(hasExcelReference || items.length > 0 || supportFiles.length > 0 || pendingFiscalXmls.length > 0);
 
   const documentsRequiringReview = useMemo(() => {
     const candidates = [...supportFiles, ...pendingFiscalXmls];
@@ -1019,35 +1029,116 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
     setActionSuccess(`Complemento fiscal "${removedXml.name}" regresó a la bandeja de pendientes.`);
   }
 
-  // Confirmación de importación masiva desde Reporte de Gastos Excel (.xlsx)
-  function handleExcelImportConfirmed(
-    newItems: ExpenseItem[],
-    originalFile: ExpenseFileAttachment,
-    summary: ExcelAuditSummary
-  ) {
-    setOriginalExcelFile(originalFile);
-    setExcelAuditSummary(summary);
-    setUploadedAttachmentsPool((prev) => {
-      if (prev.some((a) => a.id === originalFile.id)) return prev;
-      return [...prev, originalFile];
-    });
+  // Confirma cada reporte mediante un guardado real antes de mostrarlo como importado.
+  // No borra objetos de Storage; las versiones retiradas permanecen en el historial.
+  async function persistExcelChange(nextItems: ExpenseItem[], nextReports: ExpenseExcelReport[], archiveLegacyExcelId?: string): Promise<boolean> {
+    if (!loadedRequest || !canEdit || excelMutationInFlightRef.current || savingDraft || submittingFinal) return false;
+    if (!nextItems.length) {
+      setActionError('No se puede dejar el expediente sin partidas. Agrega otro reporte antes de retirar el último.');
+      return false;
+    }
+    excelMutationInFlightRef.current = true;
+    setSavingDraft(true);
+    setActionError(null);
+    setActionSuccess(null);
+    if (autosaveTimerRef.current) { clearTimeout(autosaveTimerRef.current); autosaveTimerRef.current = null; }
+    try {
+      await autosaveInFlightPromiseRef.current;
+      const res = await authFetch('/api/expenses/draft', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folio: loadedRequest.folio, items: nextItems, supportFiles, pendingFiscalXmls,
+          originalExcelFile, excelAuditSummary, excelReports: nextReports, excelBaseRevision: excelBaseRevisionRef.current, archiveLegacyExcelId,
+          notes, refund: refund || undefined }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'No se pudo guardar el cambio de reportes.');
+      const savedReports = data.verification.excelReports || [];
+      excelBaseRevisionRef.current = excelReportsRevision(savedReports);
+      setExcelReports(savedReports);
+      setOriginalExcelFile(data.verification.originalExcelFile || null);
+      setExcelAuditSummary(data.verification.excelAuditSummary || null);
+      if (loadedRequest.status === 'COMPROBADA') setLoadedRequest({...loadedRequest,status:'PAGADA'});
+      setItems(data.verification.items || nextItems);
+      setVerification(data.verification);
+      const savedSnapshot: DraftAutosaveSnapshot = {
+        folio: loadedRequest.folio, items: data.verification.items || nextItems,
+        supportFiles: lightweightAttachments(data.verification.supportFiles || supportFiles),
+        pendingFiscalXmls: data.verification.pendingFiscalXmls || pendingFiscalXmls,
+        originalExcelFile: data.verification.originalExcelFile || null,
+        excelAuditSummary: data.verification.excelAuditSummary || null, excelReports: savedReports,
+        notes, refund: refund || undefined,
+      };
+      setSupportFiles(savedSnapshot.supportFiles);
+      setPendingFiscalXmls(savedSnapshot.pendingFiscalXmls);
+      autosaveSnapshotRef.current = savedSnapshot;
+      lastSavedDraftSignatureRef.current = {folio:savedSnapshot.folio,signature:getDraftSnapshotSignature(savedSnapshot)};
+      return true;
+    } catch (error: any) {
+      setActionError(error.message || 'No se guardó el cambio. Se conservó la captura anterior.');
+      return false;
+    } finally {
+      excelMutationInFlightRef.current = false;
+      setSavingDraft(false);
+    }
+  }
 
-    // Control anti-duplicados:
-    // Evita duplicar partidas si ya existían exactamente con la misma fecha, concepto e importe
-    setItems((prev) => {
-      const existingSignatures = new Set(
-        prev.map((it) => `${it.expenseDate}_${it.concept.trim().toLowerCase()}_${it.amount}`)
-      );
-      const nonDuplicates = newItems.filter(
-        (it) => !existingSignatures.has(`${it.expenseDate}_${it.concept.trim().toLowerCase()}_${it.amount}`)
-      );
+  async function handleExcelImportConfirmed(newItems: ExpenseItem[], report: ExpenseExcelReport, replaceId?: string): Promise<boolean> {
+    if ((originalExcelFile && isSameExcel(originalExcelFile, report.file)) || excelReports.some(r => !r.legacyArchive && isSameExcel(r.file,report.file))) {
+      setActionError('Este archivo ya existe en el expediente, aunque tenga otro nombre.');
+      return false;
+    }
+    if (excelReports.length >= 100) { setActionError('Se alcanzó el límite de 100 reportes, incluyendo el historial.'); return false; }
+    const target = replaceId ? excelReports.find(r => r.id === replaceId && !r.archivedAt) : undefined;
+    if (replaceId && !target) { setActionError('El reporte a reemplazar ya no está disponible.'); return false; }
+    if (target && items.some(i => i.excelReportId === target.id && (i.xmlFile || i.pdfFile || i.ticketFile))) {
+      setActionError('El reporte tiene documentos vinculados a sus partidas. Desvincúlalos sin borrarlos antes de reemplazarlo.');
+      return false;
+    }
+    const overlaps = activeExcelReports(excelReports).some(r => r.id !== replaceId && excelPeriodsOverlap(r,report))
+      || items.some(i => i.importedFromExcel && !i.excelReportId && report.startDate && report.endDate && i.expenseDate >= report.startDate && i.expenseDate <= report.endDate);
+    if (overlaps && !window.confirm('Hay fechas que coinciden con otro reporte. Verifica que sean gastos distintos. ¿Confirmar la importación?')) return false;
+    if (target && !window.confirm('Se sustituirán únicamente las partidas de este reporte, incluyendo sus ajustes manuales. El Excel anterior y los comprobantes se conservarán. ¿Continuar?')) return false;
+    const nextReports = [...excelReports.map(r => r.id === replaceId ? {...r, archivedAt:new Date().toISOString()} : r),report];
+    const existingItems = items.filter(i => !replaceId || i.excelReportId !== replaceId);
+    // Tras retirar el Excel anterior, reutilizar coincidencias exactas sólo si son inequívocas.
+    // Una fila ya existente conserva su clasificación, importe, ID y comprobantes.
+    const reuseLegacyRows = excelReports.some(r => r.legacyArchive) && !originalExcelFile;
+    const unassigned = reuseLegacyRows ? existingItems.filter(i => !i.excelReportId) : [];
+    const signature = (i: ExpenseItem) => [i.expenseDate,i.concept.trim().toLowerCase(),Math.round(Number(i.amount)*100)].join('|');
+    const reused = new Map<string, ExpenseItem>();
+    const append: ExpenseItem[] = [];
+    for (const incoming of newItems) {
+      const matches = unassigned.filter(i => signature(i) === signature(incoming) && !reused.has(i.id));
+      if (matches.length > 1) { setActionError('Hay varias partidas anteriores idénticas. Revisa la matriz antes de importar para evitar duplicados.'); return false; }
+      if (matches.length === 1) {
+        const old = matches[0];
+        reused.set(old.id,{...old,importedFromExcel:true,excelReportId:incoming.excelReportId,excelCellRef:incoming.excelCellRef,excelRowIndex:incoming.excelRowIndex});
+      } else append.push(incoming);
+    }
+    if (reused.size && !window.confirm('Se encontraron '+reused.size+' partidas anteriores con la misma fecha, concepto e importe. Se reutilizarán conservando sus comprobantes, sin sumar dos veces. ¿Continuar?')) return false;
+    const nextItems = [...existingItems.map(i=>reused.get(i.id)||i),...append];
+    const ok = await persistExcelChange(nextItems,nextReports);
+    if (ok) setActionSuccess('Reporte Excel importado y guardado. ' + newItems.length + ' partidas incorporadas al expediente.');
+    return ok;
+  }
 
-      return [...prev, ...nonDuplicates];
-    });
+  async function handleArchiveLegacyExcel() {
+    if (!originalExcelFile || !canEdit) return;
+    if (!window.confirm('¿Retirar el reporte anterior? El Excel original quedará en el historial y todas las partidas y comprobantes actuales se conservarán. Al importar otros reportes, revisa las partidas anteriores para evitar duplicidades.')) return;
+    const ok = await persistExcelChange(items,excelReports,originalExcelFile.id);
+    if (ok) setActionSuccess('Excel anterior retirado. El archivo sigue disponible en el historial y las partidas se conservaron.');
+  }
 
-    setActionSuccess(
-      `¡Reporte de Gastos Excel "${originalFile.name}" importado con éxito! Se cargaron ${newItems.length} partidas al expediente y se conservó el archivo original para Finanzas.`
-    );
+  async function handleRemoveExcelReport(id: string) {
+    const report = excelReports.find(r => r.id === id && !r.archivedAt);
+    if (!report) return;
+    if (items.some(i => i.excelReportId === id && (i.xmlFile || i.pdfFile || i.ticketFile))) {
+      setActionError('Este reporte tiene documentos vinculados. Desvincúlalos sin borrarlos antes de retirarlo.');
+      return;
+    }
+    if (!window.confirm('Se retirarán de la matriz las partidas de este reporte y sus ajustes manuales. El archivo original quedará disponible en el historial. ¿Continuar?')) return;
+    const ok = await persistExcelChange(items.filter(i => i.excelReportId !== id),excelReports.map(r => r.id===id ? {...r,archivedAt:new Date().toISOString()} : r));
+    if (ok) setActionSuccess('Reporte retirado de la conciliación; el original se conserva en el historial.');
   }
 
   // Handle Finanzas Accounting Closure
@@ -1089,7 +1180,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
   // los datos más recientes y no una closure antigua.
   async function persistDraftSilently(): Promise<void> {
     const snapshot = autosaveSnapshotRef.current;
-    if (!snapshot || snapshot.items.length === 0 || submittingFinal || finalizingAccounting) return;
+    if (!snapshot || snapshot.items.length === 0 || submittingFinal || finalizingAccounting || excelMutationInFlightRef.current) return;
 
     const signatureAtStart = getDraftSnapshotSignature(snapshot);
     const lastSaved = lastSavedDraftSignatureRef.current;
@@ -1113,15 +1204,20 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
           pendingFiscalXmls: snapshot.pendingFiscalXmls,
           originalExcelFile: snapshot.originalExcelFile || null,
           excelAuditSummary: snapshot.excelAuditSummary || null,
+          excelReports: snapshot.excelReports || [],
+          excelBaseRevision: excelBaseRevisionRef.current,
           notes: snapshot.notes,
           refund: snapshot.refund || undefined,
         }),
       });
 
       if (!res.ok) {
-        console.warn('[AUTOSAVE-DRAFT] No se pudo guardar el progreso:', res.status);
+        const error = await res.json().catch(() => ({}));
+        setActionError(error.error || 'No se pudo guardar el progreso. Guarda el borrador antes de salir.');
         return;
       }
+      const saved = await res.json();
+      if (autosaveSnapshotRef.current?.folio === snapshot.folio) excelBaseRevisionRef.current = excelReportsRevision(saved.verification?.excelReports || []);
 
       lastSavedDraftSignatureRef.current = {
         folio: snapshot.folio,
@@ -1148,7 +1244,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
         changedWhileSaving &&
         latestSnapshot?.folio === snapshot.folio &&
         !submittingFinal &&
-        !finalizingAccounting
+        !finalizingAccounting && !excelMutationInFlightRef.current
       ) {
         if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = setTimeout(() => {
@@ -1161,7 +1257,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
   // Cada cambio relevante se guarda automáticamente después de una breve pausa.
   // La captura actual se actualiza antes de programar el timer.
   useEffect(() => {
-    if (!loadedRequest || !canEdit || searching || submittingFinal || finalizingAccounting) return;
+    if (!loadedRequest || !canEdit || searching || submittingFinal || finalizingAccounting || savingDraft || excelMutationInFlightRef.current) return;
 
     const snapshot: DraftAutosaveSnapshot = {
       folio: loadedRequest.folio,
@@ -1170,6 +1266,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
       pendingFiscalXmls,
       originalExcelFile,
       excelAuditSummary,
+      excelReports,
       notes,
       refund: refund || undefined,
     };
@@ -1208,13 +1305,17 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
     pendingFiscalXmls,
     originalExcelFile,
     excelAuditSummary,
+    excelReports,
+    savingDraft,
     notes,
     refund,
   ]);
 
   // Save draft
   async function handleSaveDraft() {
-    if (!loadedRequest) return;
+    if (!loadedRequest || excelMutationInFlightRef.current) return;
+    if (autosaveTimerRef.current) { clearTimeout(autosaveTimerRef.current); autosaveTimerRef.current = null; }
+    await autosaveInFlightPromiseRef.current;
     if (items.length === 0) {
       setActionError('No se puede guardar un borrador vacío. Recupera o agrega las partidas antes de guardar.');
       return;
@@ -1234,6 +1335,8 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
           pendingFiscalXmls,
           originalExcelFile: originalExcelFile || null,
           excelAuditSummary: excelAuditSummary || null,
+          excelReports,
+          excelBaseRevision: excelBaseRevisionRef.current,
           notes,
           refund: refund || undefined,
         }),
@@ -1248,6 +1351,8 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
       setSupportFiles(savedSupportFiles);
       setOriginalExcelFile(data.verification.originalExcelFile || null);
       setExcelAuditSummary(data.verification.excelAuditSummary || null);
+      setExcelReports(data.verification.excelReports || []);
+      excelBaseRevisionRef.current = excelReportsRevision(data.verification.excelReports || []);
       const savedDraftSnapshot: DraftAutosaveSnapshot = {
         folio: loadedRequest.folio,
         items,
@@ -1255,6 +1360,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
         pendingFiscalXmls: data.verification.pendingFiscalXmls || [],
         originalExcelFile: data.verification.originalExcelFile || null,
         excelAuditSummary: data.verification.excelAuditSummary || null,
+        excelReports: data.verification.excelReports || [],
         notes,
         refund: refund || undefined,
       };
@@ -1286,7 +1392,9 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
 
   // Final submission to Finanzas
   async function executeSubmitFinal() {
-    if (!loadedRequest) return;
+    if (!loadedRequest || excelMutationInFlightRef.current) return;
+    if (autosaveTimerRef.current) { clearTimeout(autosaveTimerRef.current); autosaveTimerRef.current = null; }
+    await autosaveInFlightPromiseRef.current;
     setSubmittingFinal(true);
     setActionSuccess(null);
     setActionError(null);
@@ -1302,6 +1410,8 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
           pendingFiscalXmls,
           originalExcelFile: originalExcelFile || null,
           excelAuditSummary: excelAuditSummary || null,
+          excelReports,
+          excelBaseRevision: excelBaseRevisionRef.current,
           notes,
           refund: refund || undefined,
           confirmDocumentReview,
@@ -1318,6 +1428,8 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
       setSupportFiles(data.verification.supportFiles || []);
       setOriginalExcelFile(data.verification.originalExcelFile || null);
       setExcelAuditSummary(data.verification.excelAuditSummary || null);
+      setExcelReports(data.verification.excelReports || []);
+      excelBaseRevisionRef.current = excelReportsRevision(data.verification.excelReports || []);
       setCanEdit(false);
       setShowConfirmFinalModal(false);
       setStatusNotice('Comprobación finalizada y enviada con éxito a Finanzas.');
@@ -1394,6 +1506,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
       setTimeout(() => downloadAttachment(originalExcelFile), delayCounter * 250);
       delayCounter++;
     }
+    for (const report of activeExcelReports(excelReports)) { setTimeout(() => downloadAttachment(report.file), delayCounter++ * 250); }
     // Ficha de reintegro
     if (refund?.receiptFile) {
       setTimeout(() => downloadAttachment(refund.receiptFile!), delayCounter * 250);
@@ -1433,6 +1546,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
       setTimeout(() => downloadAttachment(v.originalExcelFile!), delayCounter * 250);
       delayCounter++;
     }
+    for (const report of activeExcelReports(v.excelReports)) { setTimeout(() => downloadAttachment(report.file), delayCounter++ * 250); }
     if (v.refund?.receiptFile) {
       setTimeout(() => {
         downloadAttachment(v.refund!.receiptFile!);
@@ -2550,7 +2664,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
                     <div className="rounded-lg bg-white/85 border border-slate-200 p-2.5 min-w-0">
                       <span className="block text-[10px] font-bold uppercase tracking-wide text-slate-500">Total reportado en Excel</span>
                       <span className="block mt-1 text-sm font-black font-mono text-slate-900">{hasExcelReference ? formatCurrency(totalReportadoExcel ?? 0) : 'No disponible'}</span>
-                      <span className="block mt-0.5 text-[10px] text-slate-500">{hasExcelReference ? 'Importe declarado en el reporte' : 'No se ha importado un reporte Excel'}</span>
+                      <span className="block mt-0.5 text-[10px] text-slate-500">{hasExcelReference ? 'Suma de los reportes activos' : 'No se ha importado un reporte Excel'}</span>
                     </div>
                     <div className="rounded-lg bg-white/85 border border-slate-200 p-2.5 min-w-0">
                       <span className="block text-[10px] font-bold uppercase tracking-wide text-slate-500">Total de gastos registrados</span>
@@ -2768,6 +2882,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
 
             {/* IMPORTADOR DE REPORTE DE GASTOS EXCEL (.XLSX) */}
             <ExcelExpensesImporter
+              key={loadedRequest.folio}
               folio={loadedRequest.folio}
               tripStartDate={loadedRequest.startDate}
               tripEndDate={loadedRequest.endDate}
@@ -2775,6 +2890,10 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
               canRecoverHistorical={isPrivileged}
               existingOriginalFile={originalExcelFile || undefined}
               existingAuditSummary={excelAuditSummary || undefined}
+              existingReports={excelReports}
+              busy={savingDraft || submittingFinal}
+              onRemoveReport={handleRemoveExcelReport}
+              onArchiveLegacy={handleArchiveLegacyExcel}
               onImportConfirmed={handleExcelImportConfirmed}
               onDownloadOriginalFile={downloadAttachment}
               onHistoricalFileRecovered={(file, summary) => {
@@ -2782,10 +2901,6 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
                 setExcelAuditSummary(summary || null);
                 setUploadedAttachmentsPool((prev) => [...prev.filter((entry) => entry.id !== file.id), file]);
                 setActionSuccess('Copia histórica de Excel recuperada. No se ha verificado que sea idéntica al archivo subido posteriormente.');
-              }}
-              onOriginalFileRemoved={() => {
-                setOriginalExcelFile(null);
-                setExcelAuditSummary(null);
               }}
             />
 
@@ -2915,7 +3030,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
                   </button>
                 )}
 
-                {(verification || supportFiles.length > 0 || items.some(i => i.xmlFile || i.pdfFile || i.ticketFile) || pendingFiscalXmls.length > 0 || originalExcelFile) && (
+                {(verification || supportFiles.length > 0 || items.some(i => i.xmlFile || i.pdfFile || i.ticketFile) || pendingFiscalXmls.length > 0 || originalExcelFile || excelReports.length > 0) && (
                   <button
                     type="button"
                     onClick={downloadAllCurrentFiles}

@@ -11,10 +11,13 @@ import type { User, ExpenseItem, ExpenseVerification, ExpenseFileAttachment } fr
 import { computeExpenseBalances } from '../src/utils/expenseCalculations.js';
 import { summarizeDocumentTotals } from '../src/utils/documentTotals.js';
 import { parseDimerExpenseExcel } from './excelImport.js';
+import { archiveLegacyExcel, signExcelReport, validateExcelReports } from './excelReportValidation.js';
+import { isSameExcel } from '../src/utils/excelReports.js';
+import { assertExcelReportPersistenceReady } from './excelReportPersistence.js';
 import { analyzeDocumentAmount } from './documentAmountAnalyzer.js';
 import { supabase } from './supabase.js';
 import { getDocumentUploadAuthorization, completeExpenseDocument, getExpenseDocument, setManualDocumentAmount, deleteExpenseDocument, signedDocumentUrl, isRefundDocumentId } from './documentService.js';
-import { buildDocumentStoragePath, createSignedUpload, DOCUMENTS_BUCKET, downloadObject } from './documentStorage.js';
+import { buildDocumentStoragePath, createSignedUpload, DOCUMENTS_BUCKET, downloadObject, objectExists } from './documentStorage.js';
 
 
 const OFFICIAL_TEMPLATE_SOURCE_FOLIO = 'VIAT-2026-000002';
@@ -914,9 +917,18 @@ export function registerExpenseRoutes(app: Express) {
       if (!privileged && !isOwner(request, user)) return res.status(403).json({ success: false, error: 'No tienes permiso para importar el Excel en este folio' });
       if (request.status !== 'PAGADA' && request.status !== 'COMPROBADA') return res.status(400).json({ success: false, error: `Solo se puede importar el reporte en solicitudes pagadas. Estado actual: ${request.status}` });
 
+      if (request.status === 'COMPROBADA' && !privileged) return res.status(409).json({success:false,error:'El expediente ya fue finalizado.'});
+      if (req.body.multiReport === true) await assertExcelReportPersistenceReady();
       const fileId = `excel_${sha256.slice(0, 24)}`;
+      const current = await getVerificationByFolioFast(folio,request.id);
+      const known = [current?.originalExcelFile,...(current?.excelReports || []).filter(r=>!r.legacyArchive).map(r=>r.file)].filter(Boolean);
+      if (known.some(f => f!.id === fileId || f!.sha256 === sha256)) return res.status(409).json({success:false,error:'Este archivo Excel ya está registrado, aunque tenga otro nombre.'});
       const storagePath = buildDocumentStoragePath(folio, fileId, name);
-      const upload = await createSignedUpload(storagePath);
+      if (await objectExists(storagePath)) {
+        if (req.body.multiReport !== true) return res.status(409).json({success:false,error:'El archivo ya fue cargado. Actualiza la página antes de continuar.'});
+        return res.json({success:true,fileId,storagePath,alreadyUploaded:true,mimeType:OFFICIAL_TEMPLATE_MIME});
+      }
+      const upload = await createSignedUpload(storagePath,false);
       return res.json({ success: true, fileId, storagePath, signedUrl: upload.signedUrl, token: upload.token, mimeType: OFFICIAL_TEMPLATE_MIME });
     } catch (e: any) {
       console.error('[EXPENSE-EXCEL-UPLOAD-URL-ERROR]', e);
@@ -942,6 +954,7 @@ export function registerExpenseRoutes(app: Express) {
       if (!privileged && !isOwner(request, user)) return res.status(403).json({ success: false, error: 'No tienes permiso para importar el Excel en este folio' });
       if (request.status !== 'PAGADA' && request.status !== 'COMPROBADA') return res.status(400).json({ success: false, error: `Solo se puede importar el reporte en solicitudes pagadas. Estado actual: ${request.status}` });
 
+      if (request.status === 'COMPROBADA' && !privileged) return res.status(409).json({success:false,error:'El expediente ya fue finalizado.'});
       let dataUrl = String(file.dataUrl || '');
       let sourceBuffer: Buffer;
       if (storagePath) {
@@ -978,12 +991,13 @@ export function registerExpenseRoutes(app: Express) {
       }
 
       if (!storagePath) {
-        const { error: storageError } = await supabase.storage.from(DOCUMENTS_BUCKET).upload(
-          finalStoragePath,
-          sourceBuffer,
-          { contentType: fileType, upsert: true },
-        );
-        if (storageError) throw new Error(storageError.message || 'No fue posible guardar el Excel original en Storage.');
+        if (await objectExists(finalStoragePath)) {
+          const previous = await downloadObject(finalStoragePath);
+          if (crypto.createHash('sha256').update(previous).digest('hex') !== sha256) throw new Error('La ruta del Excel ya está ocupada por otro contenido. No se sobrescribió.');
+        } else {
+          const {error:storageError} = await supabase.storage.from(DOCUMENTS_BUCKET).upload(finalStoragePath,sourceBuffer,{contentType:fileType,upsert:false});
+          if (storageError) throw new Error(storageError.message || 'No fue posible guardar el Excel original en Storage.');
+        }
       }
 
       const savedOriginalExcelFile: ExpenseFileAttachment = {
@@ -997,8 +1011,9 @@ export function registerExpenseRoutes(app: Express) {
       };
       const existing = await getVerificationByFolio(folio);
       const existingOriginal = existing?.originalExcelFile;
-      const isDuplicate = Boolean(existingOriginal && existingOriginal.name === savedOriginalExcelFile.name && existingOriginal.size === savedOriginalExcelFile.size);
-      return res.json({ success: true, folio, ...parsed, originalExcelFile: savedOriginalExcelFile, isDuplicate });
+      const isDuplicate = Boolean((existingOriginal && isSameExcel(existingOriginal,savedOriginalExcelFile)) || existing?.excelReports?.some(r => !r.legacyArchive && isSameExcel(r.file,savedOriginalExcelFile)));
+      const report = { id: savedOriginalExcelFile.id, file: savedOriginalExcelFile, summary: parsed.excelAuditSummary, startDate: parsed.startDate, endDate: parsed.endDate };
+      return res.json({ success: true, folio, ...parsed, originalExcelFile: savedOriginalExcelFile, isDuplicate, reportProof: signExcelReport(folio,report) });
     } catch (e: any) {
       console.error('[EXPENSE-EXCEL-IMPORT-ERROR]', e);
       return res.status(400).json({ success: false, error: e.message || 'Error al procesar el archivo Excel.' });
@@ -1121,6 +1136,7 @@ export function registerExpenseRoutes(app: Express) {
       if (!privileged && !isOwner(request, user)) return res.status(403).json({ success: false, error: 'No tienes permiso para modificar este expediente' });
       if (request.status !== 'PAGADA' && !(request.status === 'COMPROBADA' && privileged)) return res.status(409).json({ success: false, error: 'El expediente no permite eliminar el reporte Excel en su estado actual.' });
       const existing = await getVerificationByFolio(folio);
+      if (existing?.excelReports?.length) return res.status(409).json({success:false,error:'El Excel histórico se conserva en expedientes multirreporte.'});
       if (!existing?.originalExcelFile) return res.status(404).json({ success: false, error: 'No existe un reporte Excel original en este expediente.' });
       const now = new Date().toISOString();
       const saved = await saveVerification({ ...existing, originalExcelFile: undefined, excelAuditSummary: undefined, updatedAt: now });
@@ -1163,6 +1179,19 @@ export function registerExpenseRoutes(app: Express) {
       // El autosave no necesita sincronizar toda la tabla audit_logs. Solo
       // requiere conocer la última versión de este expediente.
       const existing = await getVerificationByFolioFast(folio, request.id);
+      const archiveLegacyRequested = req.body.archiveLegacyExcelId !== undefined;
+      let excelReports;
+      try {
+        excelReports = validateExcelReports(folio,existing,req.body.excelReports,req.body.excelBaseRevision,items);
+        if (archiveLegacyRequested) {
+          if (!Array.isArray(excelReports) || excelReports.length >= 100) throw new Error('No se puede archivar el reporte anterior en esta captura.');
+          const archive = archiveLegacyExcel(existing,req.body.archiveLegacyExcelId,new Date().toISOString());
+          // No se borran partidas históricas ni se presume que pertenecen al último Excel.
+          if ((existing?.items || []).some(i => !items.some(next => next.id === i.id))) throw new Error('El retiro histórico debe conservar todas las partidas actuales.');
+          excelReports = [...excelReports,archive];
+        }
+        if (excelReports?.length) await assertExcelReportPersistenceReady();
+      } catch (error: any) { return res.status(409).json({success:false,error:error.message}); }
       const now = new Date().toISOString();
 
       // Los documentos V2 son datos canónicos del expediente. El navegador puede
@@ -1201,31 +1230,35 @@ export function registerExpenseRoutes(app: Express) {
         status: 'BORRADOR', items, ...totals, notes,
         supportFiles: mergedSupportFiles,
         pendingFiscalXmls: Array.isArray(req.body.pendingFiscalXmls) ? req.body.pendingFiscalXmls : (existing?.pendingFiscalXmls || []),
-        originalExcelFile: Object.prototype.hasOwnProperty.call(req.body, 'originalExcelFile') ? (req.body.originalExcelFile || undefined) : existing?.originalExcelFile,
-        excelAuditSummary: Object.prototype.hasOwnProperty.call(req.body, 'excelAuditSummary') ? (req.body.excelAuditSummary || undefined) : existing?.excelAuditSummary,
+        originalExcelFile: archiveLegacyRequested ? undefined : excelReports !== undefined ? existing?.originalExcelFile : (Object.prototype.hasOwnProperty.call(req.body,'originalExcelFile') ? req.body.originalExcelFile || undefined : existing?.originalExcelFile),
+        excelAuditSummary: archiveLegacyRequested ? undefined : excelReports !== undefined ? existing?.excelAuditSummary : (Object.prototype.hasOwnProperty.call(req.body,'excelAuditSummary') ? req.body.excelAuditSummary || undefined : existing?.excelAuditSummary),
+        excelReports,
+        auditSnapshotId: existing?.auditSnapshotId,
         refund: refund !== undefined ? refund : existing?.refund,
         submittedAt: existing?.submittedAt, updatedAt: now, createdAt: existing?.createdAt || now,
       };
       // Guarda en memoria/cache sin disparar una sincronización global.
       // La persistencia durable continúa siendo el audit log que se inserta abajo.
       const saved = saveVerificationFast(verification);
-      if (request.status === 'COMPROBADA' && privileged) {
+      const reopen = request.status === 'COMPROBADA' && privileged;
+      const atomic = Boolean(excelReports?.length);
+      if (reopen && !atomic) {
         await updateRequest(request.id, {
-          status: 'PAGADA',
-          updatedAt: now,
-          comments: `${request.comments || ''} | Corrección de comprobación reabierta por ${user.name}`.trim(),
+          status:'PAGADA',updatedAt:now,
+          comments:`${request.comments || ''} | Corrección de comprobación reabierta por ${user.name}`.trim(),
         });
       }
       await recordAuditLog({
         requestId: request.id,
         userId: user.id,
         action: request.status === 'COMPROBADA' ? 'CORRECCION_COMPROBACION_BORRADOR' : 'COMPROBACION_GASTOS_BORRADOR',
-        details: { verification: saved, previousStatus: request.status },
+        details: { verification:saved, previousStatus:request.status,
+          ...(atomic && reopen ? {atomicExpenseStatus:'PAGADA',atomicExpenseComments:`${request.comments || ''} | Corrección de comprobación reabierta por ${user.name}`.trim()} : {}) },
       });
       return res.json({ success: true, verification: saved });
     } catch (e: any) {
       console.error('[EXPENSE-DRAFT-ERROR]', e);
-      return res.status(500).json({ success: false, error: e.message || 'Error al guardar borrador' });
+      return res.status(e.code === '40001' ? 409 : 500).json({ success: false, error: e.message || 'Error al guardar borrador' });
     }
   });
 
@@ -1279,6 +1312,12 @@ export function registerExpenseRoutes(app: Express) {
         ? req.body.pendingFiscalXmls as ExpenseFileAttachment[]
         : (existing?.pendingFiscalXmls || []);
 
+      let excelReports;
+      try {
+        excelReports = validateExcelReports(folio,existing,req.body.excelReports,req.body.excelBaseRevision,items);
+        if (excelReports?.length) await assertExcelReportPersistenceReady();
+      } catch (error: any) { return res.status(409).json({success:false,error:error.message}); }
+      // La referencia Excel es informativa. El cierre conserva la regla documental vigente, incluida la captura manual.
       const reconciliationError = validateDocumentReconciliation(items, supportFiles, pendingFiscalXmls);
       if (reconciliationError) return res.status(400).json({ success: false, error: reconciliationError });
 
@@ -1297,15 +1336,20 @@ export function registerExpenseRoutes(app: Express) {
         status: 'ENVIADA', items, ...totals, notes,
         supportFiles,
         pendingFiscalXmls,
-        originalExcelFile: req.body.originalExcelFile || existing?.originalExcelFile,
-        excelAuditSummary: req.body.excelAuditSummary || existing?.excelAuditSummary,
+        originalExcelFile: excelReports !== undefined ? existing?.originalExcelFile : req.body.originalExcelFile || existing?.originalExcelFile,
+        excelAuditSummary: excelReports !== undefined ? existing?.excelAuditSummary : req.body.excelAuditSummary || existing?.excelAuditSummary,
+        excelReports,
+        auditSnapshotId: existing?.auditSnapshotId,
         refund: refund !== undefined ? refund : existing?.refund,
         submittedAt: now, updatedAt: now, createdAt: existing?.createdAt || now,
       };
 
       const saved = await saveVerification(verification);
-      const updatedRequest = await updateRequest(request.id, { status: 'COMPROBADA', updatedAt: now });
-      await recordAuditLog({ requestId: request.id, userId: user.id, action: 'COMPROBACION_GASTOS_FINALIZADA', details: { verification: saved, folio: request.folio, submittedAt: now } });
+      const atomic = Boolean(excelReports?.length);
+      const updatedRequest = atomic ? {...request,status:'COMPROBADA' as const,updatedAt:now} : await updateRequest(request.id,{status:'COMPROBADA',updatedAt:now});
+      await recordAuditLog({requestId:request.id,userId:user.id,action:'COMPROBACION_GASTOS_FINALIZADA',
+        details:{verification:saved,folio:request.folio,submittedAt:now,...(atomic?{previousStatus:request.status,atomicExpenseStatus:'COMPROBADA'}:{})}});
+      // En multirreporte el cambio de estado y el snapshot se confirman en la misma transacción PostgreSQL.
 
       const finanzasEmail = effectiveFinanzasEmail();
       if (finanzasEmail && finanzasEmail !== user.email.toLowerCase()) {
@@ -1324,7 +1368,7 @@ export function registerExpenseRoutes(app: Express) {
       return res.json({ success: true, request: updatedRequest, verification: saved, message: 'Comprobación finalizada y enviada a Finanzas con éxito.' });
     } catch (e: any) {
       console.error('[EXPENSE-SUBMIT-ERROR]', e);
-      return res.status(500).json({ success: false, error: e.message || 'Error al finalizar comprobación' });
+      return res.status(e.code === '40001' ? 409 : 500).json({ success: false, error: e.message || 'Error al finalizar comprobación' });
     }
   });
 
@@ -1389,6 +1433,7 @@ export function registerExpenseRoutes(app: Express) {
         : await findFileById(fileId);
       if (!found) return res.status(404).json({ success: false, error: 'Archivo no encontrado' });
 
+      if (request && found.folio !== request.folio) return res.status(404).json({success:false,error:'Archivo no encontrado en este expediente.'});
       const resolvedRequest = request || await getRequest(found.folio);
       if (!resolvedRequest) return res.status(404).json({ success: false, error: 'Solicitud relacionada no encontrada' });
       if (!userIsAdminOrFinanzas(user) && !isOwner(resolvedRequest, user)) return res.status(403).json({ success: false, error: 'No tienes permiso para consultar este archivo' });

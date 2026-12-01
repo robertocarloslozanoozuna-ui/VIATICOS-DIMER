@@ -113,6 +113,7 @@ function sanitizeVerificationForAudit(verification: any) {
     cloned.pendingFiscalXmls = cloned.pendingFiscalXmls.map(attachmentMetadataOnly);
   }
   if (cloned.originalExcelFile) cloned.originalExcelFile = attachmentMetadataOnly(cloned.originalExcelFile);
+  if (Array.isArray(cloned.excelReports)) cloned.excelReports = cloned.excelReports.map((r: any) => ({ ...r, file: attachmentMetadataOnly(r.file) }));
   if (cloned.refund?.receiptFile) cloned.refund.receiptFile = attachmentMetadataOnly(cloned.refund.receiptFile);
   if (cloned.refund?.signedReceiptFile) cloned.refund.signedReceiptFile = attachmentMetadataOnly(cloned.refund.signedReceiptFile);
 
@@ -149,6 +150,8 @@ export async function recordAuditLog(p:{requestId?:string|null;userId:string;act
   if (details?.verification) {
     const originalVerification = details.verification;
     const sanitized = sanitizeVerificationForAudit(originalVerification);
+    details.expectedSnapshotId = originalVerification.auditSnapshotId || null;
+    delete sanitized.auditSnapshotId;
 
     if (p.action === 'COMPROBACION_GASTOS_DOCUMENTO' && details.documentId) {
       const document = findAttachmentById(originalVerification, String(details.documentId));

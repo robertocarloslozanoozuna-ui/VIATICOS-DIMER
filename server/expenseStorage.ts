@@ -165,6 +165,8 @@ function extractVerification(details: any, row: any): ExpenseVerification | null
     pendingFiscalXmls: Array.isArray(source.pendingFiscalXmls) ? source.pendingFiscalXmls : [],
     originalExcelFile: source.originalExcelFile,
     excelAuditSummary: source.excelAuditSummary,
+    excelReports: Array.isArray(source.excelReports) ? source.excelReports : undefined,
+    auditSnapshotId: row.id ? String(row.id) : undefined,
     submittedAt: source.submittedAt, updatedAt: source.updatedAt || (row as any).created_at, createdAt: source.createdAt || (row as any).created_at,
   };
   return mergeAttachmentBinaryIntoVerification(verification, details?.documentAttachment);
@@ -209,7 +211,7 @@ async function readLatestVerificationFromAudit(
     // Preferir directamente el snapshot válido más reciente. El filtro evita
     // descargar múltiples snapshots históricos que pueden repetir archivos.
     if (requireItems) query = query.contains('details', { verification: { items: [{}] } });
-    return query.order('created_at', { ascending: false }).limit(1);
+    return query.order('created_at', { ascending: false }).order('id', { ascending: false }).limit(1);
   };
 
   const { data: validData, error: validError } = await createQuery(true);
@@ -382,7 +384,7 @@ async function readLatestVerificationSummaryFromAudit(
 
     // Comprueba si existen partidas sin devolver el arreglo items.
     if (requireItems) query = query.contains('details', { verification: { items: [{}] } });
-    return query.order('created_at', { ascending: false }).limit(1);
+    return query.order('created_at', { ascending: false }).order('id', { ascending: false }).limit(1);
   };
 
   const { data: validRows, error: validError } = await createQuery(true);
@@ -471,6 +473,11 @@ async function findLegacyAttachmentInAudit(
       candidates: (row) => [row.originalExcelFile],
     },
     {
+      select: `excelReports:details->verification->excelReports,${metadata}`,
+      match: { verification: { excelReports: [{ file: { id: fileId } }] } },
+      candidates: (row) => Array.isArray(row.excelReports) ? row.excelReports.map((r: any) => r.file) : [],
+    },
+    {
       select: `refund:details->verification->refund,${metadata}`,
       match: { verification: { refund: { receiptFile: { id: fileId } } } },
       candidates: (row) => [row.refund?.receiptFile],
@@ -556,6 +563,7 @@ export async function findFileById(fileId: string, requestId?: string): Promise<
   }
 
   for (const v of (await getCache()).values()) {
+    if (requestId && v.requestId !== requestId) continue;
     for (const item of v.items || []) {
       if (item.xmlFile?.id === key) return { file: item.xmlFile, folio: v.folio, concept: item.concept };
       if (item.pdfFile?.id === key) return { file: item.pdfFile, folio: v.folio, concept: item.concept };
@@ -565,6 +573,8 @@ export async function findFileById(fileId: string, requestId?: string): Promise<
     if (support) return { file: support, folio: v.folio, concept: 'Soporte documental' };
     const pendingXml = (v.pendingFiscalXmls || []).find(f => f?.id === key);
     if (pendingXml) return { file: pendingXml, folio: v.folio, concept: 'Complemento fiscal XML' };
+    const report = v.excelReports?.find(r => r.file.id === key);
+    if (report) return { file: report.file, folio: v.folio, concept: 'Reporte de gastos Excel' };
     if (v.originalExcelFile?.id === key) return { file: v.originalExcelFile, folio: v.folio, concept: 'Reporte de gastos Excel' };
     if (v.refund?.receiptFile?.id === key) return { file: v.refund.receiptFile, folio: v.folio, concept: 'Comprobante de Reembolso a Finanzas' };
     if (v.refund?.signedReceiptFile?.id === key) return { file: v.refund.signedReceiptFile, folio: v.folio, concept: 'Recibo de Reembolso Firmado' };

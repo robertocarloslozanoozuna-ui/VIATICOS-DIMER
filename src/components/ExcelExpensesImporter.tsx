@@ -19,6 +19,7 @@ import type {
   ExpenseItem,
   ExpenseFileAttachment,
   ExcelAuditSummary,
+  ExpenseExcelReport,
   ExcelParsedExpense,
   ExpenseCategoryType,
   PaymentMethodType,
@@ -26,6 +27,7 @@ import type {
 import { CATEGORY_OPTIONS, PAYMENT_METHOD_OPTIONS } from './ExcelExpensesTable.js';
 import { authFetch } from '../utils/apiHelper.js';
 import { uploadAndImportExpenseExcel } from '../utils/documentUpload.js';
+import { activeExcelReports, excelDeclaredTotal, isSameExcel } from '../utils/excelReports.js';
 
 interface ExcelExpensesImporterProps {
   folio: string;
@@ -36,13 +38,11 @@ interface ExcelExpensesImporterProps {
   existingOriginalFile?: ExpenseFileAttachment;
   existingAuditSummary?: ExcelAuditSummary;
   onHistoricalFileRecovered?: (file: ExpenseFileAttachment, summary?: ExcelAuditSummary) => void;
-  onImportConfirmed: (
-    items: ExpenseItem[],
-    originalFile: ExpenseFileAttachment,
-    summary: ExcelAuditSummary
-  ) => void;
+  existingReports: ExpenseExcelReport[];
+  busy?: boolean;
+  onRemoveReport: (id: string) => Promise<void>;
+  onImportConfirmed: (items: ExpenseItem[], report: ExpenseExcelReport, replaceId?: string) => Promise<boolean>;
   onDownloadOriginalFile: (file: ExpenseFileAttachment) => void;
-  onOriginalFileRemoved?: () => void;
 }
 
 export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
@@ -55,7 +55,9 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
   existingAuditSummary,
   onImportConfirmed,
   onDownloadOriginalFile,
-  onOriginalFileRemoved,
+  existingReports,
+  busy = false,
+  onRemoveReport,
   onHistoricalFileRecovered,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
@@ -73,6 +75,12 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
   const [excelTotal, setExcelTotal] = useState<number>(0);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const replacementInputRef = useRef<HTMLInputElement>(null);
+  const queueRef = useRef<File[]>([]);
+  const replaceTargetRef = useRef<string | undefined>(undefined);
+  const [previewReport, setPreviewReport] = useState<ExpenseExcelReport | null>(null);
+  const [remaining, setRemaining] = useState(0);
+  const [confirming, setConfirming] = useState(false);
 
   const formatCurrency = (val: number) =>
     new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(val || 0);
@@ -84,17 +92,20 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
   };
 
   async function handleFileSelected(file: File) {
+    setPreviewReport(null);
     setImportError(null);
     setDuplicateWarning(null);
 
     const ext = file.name.toLowerCase().split('.').pop() || '';
     if (ext !== 'xlsx') {
       setImportError(`Formato no admitido (.${ext}). Solo se permite el formato oficial Excel (.xlsx).`);
+      queueRef.current = []; setRemaining(0);
       return;
     }
 
     if (file.size > 15 * 1024 * 1024) {
       setImportError(`El archivo supera el límite de 15 MB (${(file.size / (1024 * 1024)).toFixed(1)} MB).`);
+      queueRef.current = []; setRemaining(0);
       return;
     }
 
@@ -113,15 +124,16 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
       setParseWarnings(data.warnings || []);
       setExcelTotal(data.totalExcel || 0);
 
-      if (data.isDuplicate) {
-        setDuplicateWarning(
-          `Advertencia: El archivo "${file.name}" ya había sido importado anteriormente en este folio.`
-        );
+      if (data.isDuplicate || (existingOriginalFile && isSameExcel(existingOriginalFile,data.originalExcelFile)) || existingReports.some(r => isSameExcel(r.file,data.originalExcelFile))) {
+        throw new Error('El archivo ya existe en el expediente, aunque tenga otro nombre.');
       }
+      if (!data.reportProof) throw new Error('El servidor no devolvió la validación del reporte.');
+      setPreviewReport({id:data.originalExcelFile.id,file:data.originalExcelFile,summary:data.excelAuditSummary,startDate:data.startDate,endDate:data.endDate,proof:data.reportProof});
 
       setShowPreviewModal(true);
     } catch (err: any) {
-      setImportError(err.message || 'Error inesperado al importar el Excel.');
+      setImportError(file.name + ': ' + (err.message || 'Error inesperado al importar el Excel.') + (queueRef.current.length ? ' Los archivos restantes no se procesaron; selecciónalos de nuevo.' : ''));
+      queueRef.current = []; setRemaining(0);
     } finally {
       setProcessing(false);
       if (fileInputRef.current) {
@@ -130,12 +142,20 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
     }
   }
 
+  function startQueue(files: File[]) {
+    if (processing || confirming || busy || showPreviewModal || !files.length) return;
+    replaceTargetRef.current = undefined;
+    queueRef.current = files.slice(1); setRemaining(queueRef.current.length);
+    void handleFileSelected(files[0]);
+  }
+  function cancelPreview() { if (confirming) return; setShowPreviewModal(false); queueRef.current = []; setRemaining(0); replaceTargetRef.current = undefined; }
+
   function handleDrop(e: React.DragEvent) {
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      handleFileSelected(e.dataTransfer.files[0]);
+      startQueue(Array.from(e.dataTransfer.files));
     }
   }
 
@@ -164,12 +184,13 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
   const currentReconciliationStatus =
     currentDifference === 0 ? 'CONCILIACION_CORRECTA' : 'DIFERENCIA_DETECTADA';
 
-  function handleConfirmImport() {
-    if (!originalExcelFile || !auditSummary) return;
+  async function handleConfirmImport() {
+    if (!originalExcelFile || !auditSummary || !previewReport || confirming) return;
+    setConfirming(true);
 
     // Convertir partidas del preview a ExpenseItems oficiales del sistema
     const convertedItems: ExpenseItem[] = parsedItems.map((p, idx) => ({
-      id: `item_excel_${Date.now()}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
+      id: `item_${previewReport.id}_${p.excelCellRef || idx + 1}`,
       concept: p.concept,
       sourceCategory: p.sourceCategory,
       amount: Number(p.amount) || 0,
@@ -179,6 +200,8 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
       paymentMethod: p.paymentMethod || 'ANTICIPO',
       importedFromExcel: true,
       excelRowIndex: idx + 1,
+      excelReportId: previewReport.id,
+      excelCellRef: p.excelCellRef,
       createdAt: new Date().toISOString(),
     }));
 
@@ -190,8 +213,14 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
       reconciliationStatus: currentReconciliationStatus,
     };
 
-    onImportConfirmed(convertedItems, originalExcelFile, updatedSummary);
-    setShowPreviewModal(false);
+    try {
+      const ok = await onImportConfirmed(convertedItems,{...previewReport,summary:updatedSummary},replaceTargetRef.current);
+      if (!ok) { setImportError('El reporte no se guardó. Revisa el aviso del expediente; los reportes anteriores se conservaron.'); return; }
+      setShowPreviewModal(false);
+      replaceTargetRef.current = undefined;
+      const next = queueRef.current.shift(); setRemaining(queueRef.current.length);
+      if (next) void handleFileSelected(next);
+    } finally { setConfirming(false); }
   }
 
   return (
@@ -270,24 +299,7 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
                   <span>{recoveringHistorical ? 'Recuperando copia...' : 'Recuperar copia histórica'}</span>
                 </button>
               )}
-              {canEdit && (
-                <button type="button" onClick={async () => {
-                  if (!window.confirm('¿Deseas eliminar el reporte Excel original de este expediente? Las partidas ya importadas NO se eliminarán.')) return;
-                  setProcessing(true); setImportError(null);
-                  try {
-                    const res = await authFetch('/api/expenses/excel/' + encodeURIComponent(folio), { method: 'DELETE' });
-                    const data = await res.json();
-                    if (!res.ok || !data.success) throw new Error(data.error || 'No se pudo eliminar el reporte Excel.');
-                    setOriginalExcelFile(null); setAuditSummary(null); setParsedItems([]); setParseWarnings([]); setExcelTotal(0); setDuplicateWarning(null);
-                    onOriginalFileRemoved?.();
-                  } catch (err: any) {
-                    setImportError(err.message || 'No se pudo eliminar el reporte Excel.');
-                  } finally { setProcessing(false); }
-                }} className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold shadow-xs transition cursor-pointer shrink-0" title="Eliminar el Excel original del expediente; no elimina las partidas importadas">
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Eliminar Reporte</span>
-                </button>
-              )}
+              <span className="text-[10px] text-emerald-100">Reporte histórico protegido</span>
             </>
           )}
         </div>
@@ -323,6 +335,34 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
           </div>
         )}
 
+        {existingReports.length > 0 && (
+          <div className="space-y-2">
+            <div className="flex justify-between items-center">
+              <strong className="text-sm text-slate-800">Reportes del expediente ({activeExcelReports(existingReports).length + (existingOriginalFile ? 1 : 0)})</strong>
+              <strong className="font-mono text-emerald-800">{formatCurrency(excelDeclaredTotal(existingAuditSummary,existingReports) || 0)}</strong>
+            </div>
+            {existingOriginalFile && !existingAuditSummary && <p className="text-xs text-amber-800">El reporte histórico no tiene un total verificable. El importe mostrado solo incluye los reportes con resumen.</p>}
+            {[...activeExcelReports(existingReports), ...existingReports.filter(r => r.archivedAt)].map(report => (
+              <div key={report.id} className="flex flex-wrap items-center gap-2 p-3 border rounded-lg bg-slate-50">
+                <FileSpreadsheet className="w-5 h-5 text-emerald-700 shrink-0" />
+                <div className="flex-1 min-w-0">
+                  <p className="text-xs font-bold break-all">{report.file.name}</p>
+                  <p className="text-[11px] text-slate-600">{report.startDate || '—'} a {report.endDate || '—'} · {report.summary.itemsCount} partidas · {report.archivedAt ? 'Archivado (no suma)' : 'Activo'}</p>
+                </div>
+                <strong className="text-xs font-mono">{formatCurrency(report.summary.totalExcel)}</strong>
+                <button type="button" className="text-xs text-emerald-800 font-bold px-2 py-1" onClick={() => onDownloadOriginalFile(report.file)}>Descargar</button>
+                {canEdit && !report.archivedAt && (
+                  <>
+                    <button type="button" disabled={busy || processing || confirming} className="text-xs text-slate-700 font-bold px-2 py-1 disabled:opacity-50" onClick={() => { replaceTargetRef.current = report.id; replacementInputRef.current?.click(); }}>Reemplazar</button>
+                    <button type="button" disabled={busy || processing || confirming} className="text-xs text-rose-700 font-bold px-2 py-1 disabled:opacity-50" onClick={() => void onRemoveReport(report.id)}>Retirar</button>
+                  </>
+                )}
+              </div>
+            ))}
+            <input type="file" ref={replacementInputRef} accept=".xlsx" className="hidden" onChange={e => { const file=e.target.files?.[0]; e.target.value=''; if (file) {queueRef.current=[];setRemaining(0);void handleFileSelected(file);} }} />
+          </div>
+        )}
+
         {/* Zona de Arrastre / Selección (Sólo si canEdit) */}
         {canEdit && (
           <div>
@@ -330,7 +370,7 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
               onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
               onDragLeave={(e) => { e.preventDefault(); setIsDragging(false); }}
               onDrop={handleDrop}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => { if (!processing && !confirming && !busy && !showPreviewModal) fileInputRef.current?.click(); }}
               className={`border-2 border-dashed rounded-xl p-5 text-center cursor-pointer transition-colors ${
                 isDragging
                   ? 'border-emerald-500 bg-emerald-50/70'
@@ -340,10 +380,12 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
+                multiple
+                disabled={processing || confirming || busy}
                 accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 onChange={(e) => {
                   if (e.target.files && e.target.files.length > 0) {
-                    handleFileSelected(e.target.files[0]);
+                    startQueue(Array.from(e.target.files));
                   }
                 }}
                 className="hidden"
@@ -360,7 +402,7 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
               <p className="text-xs font-bold text-slate-800">
                 {processing
                   ? 'Leyendo e interpretando archivo Excel...'
-                  : 'Arrastra tu archivo "Reporte de Gastos DIMER.xlsx" aquí o haz clic para examinar'}
+                  : 'Selecciona o arrastra uno o varios reportes Excel (.xlsx), con cualquier nombre'}
               </p>
               <p className="text-[11px] text-slate-500 mt-1">
                 Formato admitido: <strong>.xlsx</strong> &bull; Hoja principal: <strong>REPORTE DE GASTOS MENSUAL</strong> &bull; Límite: 15 MB
@@ -421,7 +463,8 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setShowPreviewModal(false)}
+                onClick={cancelPreview}
+                disabled={confirming}
                 className="text-slate-400 hover:text-white p-1 rounded"
               >
                 <X className="w-5 h-5" />
@@ -486,6 +529,8 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
                 </div>
               </div>
 
+              {importError && <p className="text-xs font-semibold text-rose-800">{importError}</p>}
+              {remaining > 0 && <p className="text-xs font-semibold text-slate-700">Quedan {remaining} archivos por revisar. Cada reporte se guarda por separado.</p>}
               {/* Advertencias detectadas */}
               {parseWarnings.length > 0 && (
                 <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs space-y-1">
@@ -663,7 +708,8 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowPreviewModal(false)}
+                  onClick={cancelPreview}
+                disabled={confirming}
                   className="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
                 >
                   Cancelar
@@ -672,11 +718,11 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
                 <button
                   type="button"
                   onClick={handleConfirmImport}
-                  disabled={parsedItems.length === 0 || parsedItems.some((p) => !p.category || !p.paymentMethod)}
+                  disabled={confirming || busy || parsedItems.length === 0 || parsedItems.some((p) => !p.category || !p.paymentMethod || !p.excelCellRef)}
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-xs cursor-pointer transition"
                 >
                   <Check className="w-3.5 h-3.5" />
-                  <span>IMPORTAR GASTOS AL EXPEDIENTE</span>
+                  <span>{confirming ? 'GUARDANDO...' : replaceTargetRef.current ? 'CONFIRMAR REEMPLAZO' : 'IMPORTAR GASTOS AL EXPEDIENTE'}</span>
                 </button>
               </div>
             </div>

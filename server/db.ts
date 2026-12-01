@@ -150,6 +150,8 @@ export async function recordAuditLog(p:{requestId?:string|null;userId:string;act
   if (details?.verification) {
     const originalVerification = details.verification;
     const sanitized = sanitizeVerificationForAudit(originalVerification);
+    details.expectedSnapshotId = originalVerification.auditSnapshotId || null;
+    delete sanitized.auditSnapshotId;
 
     if (p.action === 'COMPROBACION_GASTOS_DOCUMENTO' && details.documentId) {
       const document = findAttachmentById(originalVerification, String(details.documentId));

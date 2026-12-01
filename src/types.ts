@@ -217,6 +217,8 @@ export interface ExpenseVerification {
   originalExcelFile?: ExpenseFileAttachment;
   excelAuditSummary?: ExcelAuditSummary;
   excelReports?: ExpenseExcelReport[];
+  /** Identificador interno del último snapshot de auditoría leído por el servidor. */
+  auditSnapshotId?: string;
   notes?: string;
   submittedAt?: string;
   updatedAt: string;

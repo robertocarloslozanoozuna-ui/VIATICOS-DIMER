@@ -166,6 +166,7 @@ function extractVerification(details: any, row: any): ExpenseVerification | null
     originalExcelFile: source.originalExcelFile,
     excelAuditSummary: source.excelAuditSummary,
     excelReports: Array.isArray(source.excelReports) ? source.excelReports : undefined,
+    auditSnapshotId: row.id ? String(row.id) : undefined,
     submittedAt: source.submittedAt, updatedAt: source.updatedAt || (row as any).created_at, createdAt: source.createdAt || (row as any).created_at,
   };
   return mergeAttachmentBinaryIntoVerification(verification, details?.documentAttachment);
@@ -210,7 +211,7 @@ async function readLatestVerificationFromAudit(
     // Preferir directamente el snapshot válido más reciente. El filtro evita
     // descargar múltiples snapshots históricos que pueden repetir archivos.
     if (requireItems) query = query.contains('details', { verification: { items: [{}] } });
-    return query.order('created_at', { ascending: false }).limit(1);
+    return query.order('created_at', { ascending: false }).order('id', { ascending: false }).limit(1);
   };
 
   const { data: validData, error: validError } = await createQuery(true);
@@ -383,7 +384,7 @@ async function readLatestVerificationSummaryFromAudit(
 
     // Comprueba si existen partidas sin devolver el arreglo items.
     if (requireItems) query = query.contains('details', { verification: { items: [{}] } });
-    return query.order('created_at', { ascending: false }).limit(1);
+    return query.order('created_at', { ascending: false }).order('id', { ascending: false }).limit(1);
   };
 
   const { data: validRows, error: validError } = await createQuery(true);

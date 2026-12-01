@@ -13,6 +13,7 @@ function uploadWithSignedUrl(
   signedUrl: string,
   file: File,
   onProgress?: (percent: number) => void,
+  upsert = true,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -20,7 +21,7 @@ function uploadWithSignedUrl(
     xhr.open('PUT', signedUrl, true);
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
     xhr.setRequestHeader('Cache-Control', 'max-age=3600');
-    xhr.setRequestHeader('x-upsert', 'true');
+    xhr.setRequestHeader('x-upsert', String(upsert));
 
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) {
@@ -151,13 +152,14 @@ export async function uploadAndImportExpenseExcel(input: {
       name: file.name,
       size: file.size,
       sha256,
+      multiReport: true,
     }),
   });
   const initData = await initResponse.json().catch(() => ({}));
   if (!initResponse.ok || !initData.success) {
     throw new Error(typeof initData.error === 'string' ? initData.error : 'No fue posible iniciar la carga del Excel.');
   }
-  if (!initData.signedUrl || !initData.storagePath || !initData.fileId) {
+  if ((!initData.alreadyUploaded && !initData.signedUrl) || !initData.storagePath || !initData.fileId) {
     throw new Error('Storage no devolvió una ruta y URL firmada válidas para el Excel.');
   }
 
@@ -165,7 +167,8 @@ export async function uploadAndImportExpenseExcel(input: {
     type: String(initData.mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),
     lastModified: file.lastModified,
   });
-  await uploadWithSignedUrl(String(initData.signedUrl), preparedFile, input.onProgress);
+  if (!initData.alreadyUploaded) await uploadWithSignedUrl(String(initData.signedUrl), preparedFile, input.onProgress, false);
+  else input.onProgress?.(100);
 
   const parseResponse = await authFetch('/api/expenses/import-excel', {
     method: 'POST',

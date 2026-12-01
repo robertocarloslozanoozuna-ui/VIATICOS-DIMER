@@ -44,6 +44,7 @@ export function validateExcelReports(folio:string,existing:ExpenseVerification|n
   const cells=new Set<string>();
   for(const item of items){
     if(!item.excelReportId)continue;
+    if(typeof item.amount !== 'number' || !Number.isFinite(item.amount) || item.amount < 0) throw new Error('Importe inválido en una partida Excel.');
     const report=result.find(r=>r.id===item.excelReportId),cell=item.excelReportId+':'+item.excelCellRef;
     if(!report||report.archivedAt||!item.excelCellRef||cells.has(cell))throw new Error('Partida Excel duplicada o sin reporte activo.');
     cells.add(cell);

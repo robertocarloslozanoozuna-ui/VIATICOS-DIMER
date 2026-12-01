@@ -1102,14 +1102,15 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
     const existingItems = items.filter(i => !replaceId || i.excelReportId !== replaceId);
     // Tras retirar el Excel anterior, reutilizar coincidencias exactas sólo si son inequívocas.
     // Una fila ya existente conserva su clasificación, importe, ID y comprobantes.
-    const unassigned = existingItems.filter(i => !i.excelReportId);
+    const reuseLegacyRows = excelReports.some(r => r.legacyArchive) && !originalExcelFile;
+    const unassigned = reuseLegacyRows ? existingItems.filter(i => !i.excelReportId) : [];
     const signature = (i: ExpenseItem) => [i.expenseDate,i.concept.trim().toLowerCase(),Math.round(Number(i.amount)*100)].join('|');
     const reused = new Map<string, ExpenseItem>();
     const append: ExpenseItem[] = [];
     for (const incoming of newItems) {
       const matches = unassigned.filter(i => signature(i) === signature(incoming) && !reused.has(i.id));
       if (matches.length > 1) { setActionError('Hay varias partidas anteriores idénticas. Revisa la matriz antes de importar para evitar duplicados.'); return false; }
-      if (matches.length === 1 && excelReports.some(r => r.legacyArchive) && !originalExcelFile) {
+      if (matches.length === 1) {
         const old = matches[0];
         reused.set(old.id,{...old,importedFromExcel:true,excelReportId:incoming.excelReportId,excelCellRef:incoming.excelCellRef,excelRowIndex:incoming.excelRowIndex});
       } else append.push(incoming);

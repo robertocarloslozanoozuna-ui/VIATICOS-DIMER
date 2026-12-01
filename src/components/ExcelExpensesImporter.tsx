@@ -340,11 +340,12 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
         {existingReports.length > 0 && (
           <div className="space-y-2">
             <div className="flex justify-between items-center">
-              <strong className="text-sm text-slate-800">Reportes del expediente ({activeExcelReports(existingReports).length + (existingOriginalFile ? 1 : 0)})</strong>
+              <strong className="text-sm text-slate-800">Reportes activos ({activeExcelReports(existingReports).length + (existingOriginalFile ? 1 : 0)})</strong>
               <strong className="font-mono text-emerald-800">{formatCurrency(excelDeclaredTotal(existingAuditSummary,existingReports) || 0)}</strong>
             </div>
             {existingOriginalFile && !existingAuditSummary && <p className="text-xs text-amber-800">El reporte histórico no tiene un total verificable. El importe mostrado solo incluye los reportes con resumen.</p>}
-            {[...activeExcelReports(existingReports), ...existingReports.filter(r => r.archivedAt)].map(report => (
+            {!existingOriginalFile && activeExcelReports(existingReports).length === 0 && <p className="text-xs text-slate-500 py-2">No hay reportes Excel activos. Puedes agregar un nuevo reporte.</p>}
+            {activeExcelReports(existingReports).map(report => (
               <div key={report.id} className="flex flex-wrap items-center gap-2 p-3 border rounded-lg bg-slate-50">
                 <FileSpreadsheet className="w-5 h-5 text-emerald-700 shrink-0" />
                 <div className="flex-1 min-w-0">
@@ -361,6 +362,28 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
                 )}
               </div>
             ))}
+            {existingReports.some(r => r.archivedAt) && (
+              <details className="rounded-lg border border-slate-200 bg-slate-50">
+                <summary className="cursor-pointer p-3 text-xs font-semibold text-slate-600">
+                  Historial de reportes retirados ({existingReports.filter(r => r.archivedAt).length})
+                </summary>
+                <div className="space-y-2 px-3 pb-3">
+                  <p className="text-[11px] text-slate-500">Los archivos originales se conservan para consulta y no suman al total de reportes activos.</p>
+                  {existingReports.filter(r => r.archivedAt).map(report => (
+                    <div key={report.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-white p-3">
+                      <FileSpreadsheet className="w-5 h-5 text-slate-500 shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <p className="text-xs font-semibold break-all">{report.file.name}</p>
+                        <p className="text-[11px] text-slate-500">Archivado · {report.legacyArchive ? 'Partidas anteriores conservadas' : 'No incluido en la conciliación Excel'}</p>
+                      </div>
+                      <span className="text-xs font-mono text-slate-500">{report.summaryUnavailable ? 'Total no disponible' : formatCurrency(report.summary.totalExcel)}</span>
+                      <button type="button" className="text-xs text-emerald-800 font-bold px-2 py-1" onClick={() => onDownloadOriginalFile(report.file)}>Descargar</button>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+            {existingReports.some(r => r.legacyArchive) && <p className="text-xs text-amber-800">Las partidas del reporte anterior se conservaron en la matriz. Revisa las coincidencias al importar otros reportes para no duplicar gastos.</p>}
             <input type="file" ref={replacementInputRef} accept=".xlsx" className="hidden" onChange={e => { const file=e.target.files?.[0]; e.target.value=''; if (file) {queueRef.current=[];setRemaining(0);void handleFileSelected(file);} }} />
           </div>
         )}

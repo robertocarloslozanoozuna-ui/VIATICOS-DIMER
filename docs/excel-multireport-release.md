@@ -10,3 +10,5 @@ No ejecutar cambios contra producción desde la rama candidata.
 - Antes de publicar: verificar respaldo y restauración, ejecutar pruebas SQL y de interfaz en un ambiente con Supabase/Storage separado, comprobar folios antiguos, carga de tres reportes, descarga por Finanzas, conciliación, cierre, reembolso y sesiones simultáneas. Medir latencia de auditoría.
 - Instalar el guard SQL sólo tras validación, antes de habilitar el cliente. No ejecutar migraciones ni pruebas destructivas sobre datos reales.
 - Después de crear expedientes multirreporte, no regresar a un backend antiguo que ignore el arreglo ni eliminar el guard como procedimiento de rollback: usar una versión compatible, o dejar el expediente en solo lectura hasta corregir el problema.
+
+- El reporte anterior puede retirarse mediante archivo lógico creado por el servidor. Sus partidas se mantienen por falta de trazabilidad; al reimportar, se reutilizan coincidencias exactas inequívocas previa confirmación. No probar en Preview conectado a la BD productiva antes de validar y coordinar la activación.

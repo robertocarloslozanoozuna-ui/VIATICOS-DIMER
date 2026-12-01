@@ -11,7 +11,7 @@ import type { User, ExpenseItem, ExpenseVerification, ExpenseFileAttachment } fr
 import { computeExpenseBalances } from '../src/utils/expenseCalculations.js';
 import { summarizeDocumentTotals } from '../src/utils/documentTotals.js';
 import { parseDimerExpenseExcel } from './excelImport.js';
-import { signExcelReport, validateExcelReports } from './excelReportValidation.js';
+import { archiveLegacyExcel, signExcelReport, validateExcelReports } from './excelReportValidation.js';
 import { isSameExcel } from '../src/utils/excelReports.js';
 import { assertExcelReportPersistenceReady } from './excelReportPersistence.js';
 import { analyzeDocumentAmount } from './documentAmountAnalyzer.js';
@@ -921,7 +921,7 @@ export function registerExpenseRoutes(app: Express) {
       if (req.body.multiReport === true) await assertExcelReportPersistenceReady();
       const fileId = `excel_${sha256.slice(0, 24)}`;
       const current = await getVerificationByFolioFast(folio,request.id);
-      const known = [current?.originalExcelFile,...(current?.excelReports || []).map(r=>r.file)].filter(Boolean);
+      const known = [current?.originalExcelFile,...(current?.excelReports || []).filter(r=>!r.legacyArchive).map(r=>r.file)].filter(Boolean);
       if (known.some(f => f!.id === fileId || f!.sha256 === sha256)) return res.status(409).json({success:false,error:'Este archivo Excel ya está registrado, aunque tenga otro nombre.'});
       const storagePath = buildDocumentStoragePath(folio, fileId, name);
       if (await objectExists(storagePath)) {
@@ -1011,7 +1011,7 @@ export function registerExpenseRoutes(app: Express) {
       };
       const existing = await getVerificationByFolio(folio);
       const existingOriginal = existing?.originalExcelFile;
-      const isDuplicate = Boolean((existingOriginal && isSameExcel(existingOriginal,savedOriginalExcelFile)) || existing?.excelReports?.some(r => isSameExcel(r.file,savedOriginalExcelFile)));
+      const isDuplicate = Boolean((existingOriginal && isSameExcel(existingOriginal,savedOriginalExcelFile)) || existing?.excelReports?.some(r => !r.legacyArchive && isSameExcel(r.file,savedOriginalExcelFile)));
       const report = { id: savedOriginalExcelFile.id, file: savedOriginalExcelFile, summary: parsed.excelAuditSummary, startDate: parsed.startDate, endDate: parsed.endDate };
       return res.json({ success: true, folio, ...parsed, originalExcelFile: savedOriginalExcelFile, isDuplicate, reportProof: signExcelReport(folio,report) });
     } catch (e: any) {
@@ -1179,9 +1179,17 @@ export function registerExpenseRoutes(app: Express) {
       // El autosave no necesita sincronizar toda la tabla audit_logs. Solo
       // requiere conocer la última versión de este expediente.
       const existing = await getVerificationByFolioFast(folio, request.id);
+      const archiveLegacyRequested = req.body.archiveLegacyExcelId !== undefined;
       let excelReports;
       try {
         excelReports = validateExcelReports(folio,existing,req.body.excelReports,req.body.excelBaseRevision,items);
+        if (archiveLegacyRequested) {
+          if (!Array.isArray(excelReports) || excelReports.length >= 100) throw new Error('No se puede archivar el reporte anterior en esta captura.');
+          const archive = archiveLegacyExcel(existing,req.body.archiveLegacyExcelId,new Date().toISOString());
+          // No se borran partidas históricas ni se presume que pertenecen al último Excel.
+          if ((existing?.items || []).some(i => !items.some(next => next.id === i.id))) throw new Error('El retiro histórico debe conservar todas las partidas actuales.');
+          excelReports = [...excelReports,archive];
+        }
         if (excelReports?.length) await assertExcelReportPersistenceReady();
       } catch (error: any) { return res.status(409).json({success:false,error:error.message}); }
       const now = new Date().toISOString();
@@ -1222,8 +1230,8 @@ export function registerExpenseRoutes(app: Express) {
         status: 'BORRADOR', items, ...totals, notes,
         supportFiles: mergedSupportFiles,
         pendingFiscalXmls: Array.isArray(req.body.pendingFiscalXmls) ? req.body.pendingFiscalXmls : (existing?.pendingFiscalXmls || []),
-        originalExcelFile: excelReports !== undefined ? existing?.originalExcelFile : (Object.prototype.hasOwnProperty.call(req.body,'originalExcelFile') ? req.body.originalExcelFile || undefined : existing?.originalExcelFile),
-        excelAuditSummary: excelReports !== undefined ? existing?.excelAuditSummary : (Object.prototype.hasOwnProperty.call(req.body,'excelAuditSummary') ? req.body.excelAuditSummary || undefined : existing?.excelAuditSummary),
+        originalExcelFile: archiveLegacyRequested ? undefined : excelReports !== undefined ? existing?.originalExcelFile : (Object.prototype.hasOwnProperty.call(req.body,'originalExcelFile') ? req.body.originalExcelFile || undefined : existing?.originalExcelFile),
+        excelAuditSummary: archiveLegacyRequested ? undefined : excelReports !== undefined ? existing?.excelAuditSummary : (Object.prototype.hasOwnProperty.call(req.body,'excelAuditSummary') ? req.body.excelAuditSummary || undefined : existing?.excelAuditSummary),
         excelReports,
         auditSnapshotId: existing?.auditSnapshotId,
         refund: refund !== undefined ? refund : existing?.refund,

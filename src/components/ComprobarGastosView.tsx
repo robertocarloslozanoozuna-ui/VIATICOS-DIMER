@@ -1031,7 +1031,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
 
   // Confirma cada reporte mediante un guardado real antes de mostrarlo como importado.
   // No borra objetos de Storage; las versiones retiradas permanecen en el historial.
-  async function persistExcelChange(nextItems: ExpenseItem[], nextReports: ExpenseExcelReport[]): Promise<boolean> {
+  async function persistExcelChange(nextItems: ExpenseItem[], nextReports: ExpenseExcelReport[], archiveLegacyExcelId?: string): Promise<boolean> {
     if (!loadedRequest || !canEdit || excelMutationInFlightRef.current || savingDraft || submittingFinal) return false;
     if (!nextItems.length) {
       setActionError('No se puede dejar el expediente sin partidas. Agrega otro reporte antes de retirar el último.');
@@ -1047,7 +1047,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
       const res = await authFetch('/api/expenses/draft', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ folio: loadedRequest.folio, items: nextItems, supportFiles, pendingFiscalXmls,
-          originalExcelFile, excelAuditSummary, excelReports: nextReports, excelBaseRevision: excelBaseRevisionRef.current,
+          originalExcelFile, excelAuditSummary, excelReports: nextReports, excelBaseRevision: excelBaseRevisionRef.current, archiveLegacyExcelId,
           notes, refund: refund || undefined }),
       });
       const data = await res.json();
@@ -1055,6 +1055,9 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
       const savedReports = data.verification.excelReports || [];
       excelBaseRevisionRef.current = excelReportsRevision(savedReports);
       setExcelReports(savedReports);
+      setOriginalExcelFile(data.verification.originalExcelFile || null);
+      setExcelAuditSummary(data.verification.excelAuditSummary || null);
+      if (loadedRequest.status === 'COMPROBADA') setLoadedRequest({...loadedRequest,status:'PAGADA'});
       setItems(data.verification.items || nextItems);
       setVerification(data.verification);
       const savedSnapshot: DraftAutosaveSnapshot = {
@@ -1080,7 +1083,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
   }
 
   async function handleExcelImportConfirmed(newItems: ExpenseItem[], report: ExpenseExcelReport, replaceId?: string): Promise<boolean> {
-    if ((originalExcelFile && isSameExcel(originalExcelFile, report.file)) || excelReports.some(r => isSameExcel(r.file,report.file))) {
+    if ((originalExcelFile && isSameExcel(originalExcelFile, report.file)) || excelReports.some(r => !r.legacyArchive && isSameExcel(r.file,report.file))) {
       setActionError('Este archivo ya existe en el expediente, aunque tenga otro nombre.');
       return false;
     }
@@ -1096,10 +1099,33 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
     if (overlaps && !window.confirm('Hay fechas que coinciden con otro reporte. Verifica que sean gastos distintos. ¿Confirmar la importación?')) return false;
     if (target && !window.confirm('Se sustituirán únicamente las partidas de este reporte, incluyendo sus ajustes manuales. El Excel anterior y los comprobantes se conservarán. ¿Continuar?')) return false;
     const nextReports = [...excelReports.map(r => r.id === replaceId ? {...r, archivedAt:new Date().toISOString()} : r),report];
-    const nextItems = [...items.filter(i => !replaceId || i.excelReportId !== replaceId),...newItems];
+    const existingItems = items.filter(i => !replaceId || i.excelReportId !== replaceId);
+    // Tras retirar el Excel anterior, reutilizar coincidencias exactas sólo si son inequívocas.
+    // Una fila ya existente conserva su clasificación, importe, ID y comprobantes.
+    const unassigned = existingItems.filter(i => !i.excelReportId);
+    const signature = (i: ExpenseItem) => [i.expenseDate,i.concept.trim().toLowerCase(),Math.round(Number(i.amount)*100)].join('|');
+    const reused = new Map<string, ExpenseItem>();
+    const append: ExpenseItem[] = [];
+    for (const incoming of newItems) {
+      const matches = unassigned.filter(i => signature(i) === signature(incoming) && !reused.has(i.id));
+      if (matches.length > 1) { setActionError('Hay varias partidas anteriores idénticas. Revisa la matriz antes de importar para evitar duplicados.'); return false; }
+      if (matches.length === 1 && excelReports.some(r => r.legacyArchive) && !originalExcelFile) {
+        const old = matches[0];
+        reused.set(old.id,{...old,importedFromExcel:true,excelReportId:incoming.excelReportId,excelCellRef:incoming.excelCellRef,excelRowIndex:incoming.excelRowIndex});
+      } else append.push(incoming);
+    }
+    if (reused.size && !window.confirm('Se encontraron '+reused.size+' partidas anteriores con la misma fecha, concepto e importe. Se reutilizarán conservando sus comprobantes, sin sumar dos veces. ¿Continuar?')) return false;
+    const nextItems = [...existingItems.map(i=>reused.get(i.id)||i),...append];
     const ok = await persistExcelChange(nextItems,nextReports);
     if (ok) setActionSuccess('Reporte Excel importado y guardado. ' + newItems.length + ' partidas incorporadas al expediente.');
     return ok;
+  }
+
+  async function handleArchiveLegacyExcel() {
+    if (!originalExcelFile || !canEdit) return;
+    if (!window.confirm('¿Retirar el reporte anterior? El Excel original quedará en el historial y todas las partidas y comprobantes actuales se conservarán. Al importar otros reportes, revisa las partidas anteriores para evitar duplicidades.')) return;
+    const ok = await persistExcelChange(items,excelReports,originalExcelFile.id);
+    if (ok) setActionSuccess('Excel anterior retirado. El archivo sigue disponible en el historial y las partidas se conservaron.');
   }
 
   async function handleRemoveExcelReport(id: string) {
@@ -2866,6 +2892,7 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
               existingReports={excelReports}
               busy={savingDraft || submittingFinal}
               onRemoveReport={handleRemoveExcelReport}
+              onArchiveLegacy={handleArchiveLegacyExcel}
               onImportConfirmed={handleExcelImportConfirmed}
               onDownloadOriginalFile={downloadAttachment}
               onHistoricalFileRecovered={(file, summary) => {

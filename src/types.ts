@@ -151,6 +151,9 @@ export interface ExpenseExcelReport {
   endDate?: string;
   proof: string;
   archivedAt?: string;
+  /** Original anterior al multirreporte, conservado sólo para consulta. */
+  legacyArchive?: boolean;
+  summaryUnavailable?: boolean;
 }
 
 export interface ExcelParsedExpense {

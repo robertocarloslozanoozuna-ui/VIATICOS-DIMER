@@ -41,6 +41,7 @@ interface ExcelExpensesImporterProps {
   existingReports: ExpenseExcelReport[];
   busy?: boolean;
   onRemoveReport: (id: string) => Promise<void>;
+  onArchiveLegacy: () => Promise<void>;
   onImportConfirmed: (items: ExpenseItem[], report: ExpenseExcelReport, replaceId?: string) => Promise<boolean>;
   onDownloadOriginalFile: (file: ExpenseFileAttachment) => void;
 }
@@ -58,6 +59,7 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
   existingReports,
   busy = false,
   onRemoveReport,
+  onArchiveLegacy,
   onHistoricalFileRecovered,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
@@ -124,7 +126,7 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
       setParseWarnings(data.warnings || []);
       setExcelTotal(data.totalExcel || 0);
 
-      if (data.isDuplicate || (existingOriginalFile && isSameExcel(existingOriginalFile,data.originalExcelFile)) || existingReports.some(r => isSameExcel(r.file,data.originalExcelFile))) {
+      if (data.isDuplicate || (existingOriginalFile && isSameExcel(existingOriginalFile,data.originalExcelFile)) || existingReports.some(r => !r.legacyArchive && isSameExcel(r.file,data.originalExcelFile))) {
         throw new Error('El archivo ya existe en el expediente, aunque tenga otro nombre.');
       }
       if (!data.reportProof) throw new Error('El servidor no devolvió la validación del reporte.');
@@ -299,7 +301,7 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
                   <span>{recoveringHistorical ? 'Recuperando copia...' : 'Recuperar copia histórica'}</span>
                 </button>
               )}
-              <span className="text-[10px] text-emerald-100">Reporte histórico protegido</span>
+              {canEdit && <button type="button" disabled={busy || processing || confirming || recoveringHistorical} onClick={() => void onArchiveLegacy()} className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-700 hover:bg-rose-600 text-white rounded-lg text-xs font-bold disabled:opacity-50" title="Retirar de reportes activos sin borrar el original ni las partidas"><Trash2 className="w-3.5 h-3.5" /> Retirar reporte anterior</button>}
             </>
           )}
         </div>
@@ -347,9 +349,9 @@ export const ExcelExpensesImporter: React.FC<ExcelExpensesImporterProps> = ({
                 <FileSpreadsheet className="w-5 h-5 text-emerald-700 shrink-0" />
                 <div className="flex-1 min-w-0">
                   <p className="text-xs font-bold break-all">{report.file.name}</p>
-                  <p className="text-[11px] text-slate-600">{report.startDate || '—'} a {report.endDate || '—'} · {report.summary.itemsCount} partidas · {report.archivedAt ? 'Archivado (no suma)' : 'Activo'}</p>
+                  <p className="text-[11px] text-slate-600">{report.legacyArchive ? 'Reporte anterior · Original conservado · Partidas no eliminadas' : (report.startDate || '—') + ' a ' + (report.endDate || '—') + ' · ' + report.summary.itemsCount + ' partidas'} · {report.archivedAt ? 'Archivado (no suma)' : 'Activo'}</p>
                 </div>
-                <strong className="text-xs font-mono">{formatCurrency(report.summary.totalExcel)}</strong>
+                <strong className="text-xs font-mono">{report.summaryUnavailable ? 'Total no disponible' : formatCurrency(report.summary.totalExcel)}</strong>
                 <button type="button" className="text-xs text-emerald-800 font-bold px-2 py-1" onClick={() => onDownloadOriginalFile(report.file)}>Descargar</button>
                 {canEdit && !report.archivedAt && (
                   <>

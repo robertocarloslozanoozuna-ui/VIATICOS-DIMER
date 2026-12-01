@@ -13,6 +13,26 @@ export function signExcelReport(folio:string,r:ReportPayload):string {
 function validProof(folio:string,r:ExpenseExcelReport):boolean {
   return /^[a-f0-9]{64}$/.test(r.proof||'') && crypto.timingSafeEqual(Buffer.from(r.proof,'hex'),Buffer.from(signExcelReport(folio,r),'hex'));
 }
+/** Archivo histórico: no se inventa la procedencia de sus partidas. */
+export function archiveLegacyExcel(existing: ExpenseVerification | null | undefined, expectedFileId: unknown, now: string): ExpenseExcelReport {
+  const file = existing?.originalExcelFile;
+  if (!file || typeof expectedFileId !== 'string' || file.id !== expectedFileId) {
+    throw new Error('El reporte anterior cambió o ya no está activo. Actualiza el expediente.');
+  }
+  const summary = existing?.excelAuditSummary;
+  return {
+    id: 'legacy:' + file.id,
+    file: {...file,dataUrl:''},
+    summary: summary || {
+      filename:file.name,sizeBytes:file.size,uploadedAt:file.uploadedAt,sheetName:'',
+      totalExcel:0,totalImported:0,difference:0,itemsCount:0,reconciliationStatus:'DIFERENCIA_DETECTADA',
+    },
+    proof:'',
+    archivedAt:now,
+    legacyArchive:true,
+    summaryUnavailable:!summary,
+  };
+}
 // Archivar conserva los originales; jamás elimina un objeto de Storage.
 export function validateExcelReports(folio:string,existing:ExpenseVerification|null|undefined,incoming:unknown,baseRevision:unknown,items:ExpenseItem[]):ExpenseExcelReport[]|undefined {
   const previous=existing?.excelReports||[];
@@ -32,9 +52,10 @@ export function validateExcelReports(folio:string,existing:ExpenseVerification|n
       if(!old.archivedAt&&r.archivedAt&&(existing?.items||[]).some(i=>i.excelReportId===r.id&&(i.xmlFile||i.pdfFile||i.ticketFile)))throw new Error('El reporte tiene documentos vinculados. Revisa sus asociaciones antes de retirarlo.');
       result.push({...old,...(r.archivedAt?{archivedAt:old.archivedAt||r.archivedAt}:{})});continue;
     }
+    if(r.legacyArchive || r.summaryUnavailable || r.archivedAt) throw new Error('No se puede registrar directamente un archivo histórico.');
     const f=r.file;
     if(!/^[a-f0-9]{64}$/.test(f.sha256||'')||r.id!==f.id||f.id!=='excel_'+f.sha256!.slice(0,24)||f.storageBucket!==DOCUMENTS_BUCKET||f.storagePath!==buildDocumentStoragePath(folio,f.id,f.name)||!(/\.xlsx$/i.test(f.name))||f.size<=0||f.size>15*1024*1024||!Number.isFinite(r.summary.totalExcel)||r.summary.totalExcel<0||!validProof(folio,r))throw new Error('El reporte no corresponde a un Excel validado de este expediente.');
-    if((existing?.originalExcelFile&&isSameExcel(existing.originalExcelFile,f))||previous.some(p=>isSameExcel(p.file,f))||result.some(p=>isSameExcel(p.file,f)))throw new Error('Este archivo ya existe en el expediente.');
+    if((existing?.originalExcelFile&&isSameExcel(existing.originalExcelFile,f))||previous.some(p=>!p.legacyArchive&&isSameExcel(p.file,f))||result.some(p=>!p.legacyArchive&&isSameExcel(p.file,f)))throw new Error('Este archivo ya existe en el expediente.');
     const linked=items.filter(i=>i.excelReportId===r.id);
     const totalImported=linked.reduce((sum,i)=>sum+Math.round(Number(i.amount)*100),0)/100;
     const difference=Math.abs(Math.round(r.summary.totalExcel*100)-Math.round(totalImported*100))/100;

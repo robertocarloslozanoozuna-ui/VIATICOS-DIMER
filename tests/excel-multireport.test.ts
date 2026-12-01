@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import XLSX from 'xlsx';
 import type { ExpenseExcelReport, ExpenseItem, ExpenseVerification } from '../src/types.js';
 import { parseDimerExpenseExcel } from '../server/excelImport.js';
-import { validateExcelReports, signExcelReport } from '../server/excelReportValidation.js';
+import { archiveLegacyExcel, validateExcelReports, signExcelReport } from '../server/excelReportValidation.js';
 import { DOCUMENTS_BUCKET, buildDocumentStoragePath } from '../server/documentStorage.js';
 import { activeExcelReports, excelDeclaredTotal, excelReportsRevision, excelPeriodsOverlap, isSameExcel } from '../src/utils/excelReports.js';
 
@@ -95,4 +95,18 @@ test('rechaza metadatos manipulados y conserva gastos legítimos de mismo día e
   const result=add([],[a.report],rows);
   assert.equal(result[0].summary.totalImported,251);
   assert.equal(result[0].summary.itemsCount,2);
+});
+
+test('retira reporte anterior sin perder original ni atribuir partidas históricas',()=>{
+  const prior={...existing([],a.items),originalExcelFile:a.report.file,excelAuditSummary:a.report.summary};
+  const archived=archiveLegacyExcel(prior,a.report.file.id,'2026-12-01T12:00:00Z');
+  assert.equal(archived.legacyArchive,true);
+  assert.equal(archived.file.storagePath,a.report.file.storagePath);
+  assert.equal(archived.file.id,a.report.file.id);
+  assert.equal(excelDeclaredTotal(null,[archived]),null);
+  assert.throws(()=>archiveLegacyExcel(prior,'otro','2026-12-01T12:00:00Z'),/cambió/);
+  const next=add([archived],[archived,a.report],a.items,a.items);
+  assert.equal(next.length,2);
+  assert.equal(excelDeclaredTotal(null,next),125.5);
+  assert.throws(()=>add([], [archived],a.items),/histórico/);
 });

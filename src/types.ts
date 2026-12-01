@@ -121,6 +121,8 @@ export interface ExpenseItem {
   sourceCategory?: string;
   importedFromExcel?: boolean;
   excelRowIndex?: number;
+  excelReportId?: string;
+  excelCellRef?: string;
   xmlFile?: ExpenseFileAttachment;
   pdfFile?: ExpenseFileAttachment;
   ticketFile?: ExpenseFileAttachment;
@@ -139,6 +141,16 @@ export interface ExcelAuditSummary {
   difference: number;
   itemsCount: number;
   reconciliationStatus: 'CONCILIACION_CORRECTA' | 'DIFERENCIA_DETECTADA';
+}
+
+export interface ExpenseExcelReport {
+  id: string;
+  file: ExpenseFileAttachment;
+  summary: ExcelAuditSummary;
+  startDate?: string;
+  endDate?: string;
+  proof: string;
+  archivedAt?: string;
 }
 
 export interface ExcelParsedExpense {
@@ -204,6 +216,7 @@ export interface ExpenseVerification {
   supportFiles?: ExpenseFileAttachment[];
   originalExcelFile?: ExpenseFileAttachment;
   excelAuditSummary?: ExcelAuditSummary;
+  excelReports?: ExpenseExcelReport[];
   notes?: string;
   submittedAt?: string;
   updatedAt: string;

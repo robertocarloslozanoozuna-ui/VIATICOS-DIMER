@@ -113,6 +113,7 @@ function sanitizeVerificationForAudit(verification: any) {
     cloned.pendingFiscalXmls = cloned.pendingFiscalXmls.map(attachmentMetadataOnly);
   }
   if (cloned.originalExcelFile) cloned.originalExcelFile = attachmentMetadataOnly(cloned.originalExcelFile);
+  if (Array.isArray(cloned.excelReports)) cloned.excelReports = cloned.excelReports.map((r: any) => ({ ...r, file: attachmentMetadataOnly(r.file) }));
   if (cloned.refund?.receiptFile) cloned.refund.receiptFile = attachmentMetadataOnly(cloned.refund.receiptFile);
   if (cloned.refund?.signedReceiptFile) cloned.refund.signedReceiptFile = attachmentMetadataOnly(cloned.refund.signedReceiptFile);
 

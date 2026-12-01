@@ -311,6 +311,8 @@ export function parseDimerExpenseExcel(input: {
       reconciliationStatus: difference <= tolerance ? 'CONCILIACION_CORRECTA' as const : 'DIFERENCIA_DETECTADA' as const,
     },
     warnings,
+    startDate: [...dateValues].filter(Boolean).sort()[0],
+    endDate: [...dateValues].filter(Boolean).sort().at(-1),
     totalExcel,
   };
 }

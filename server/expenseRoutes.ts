@@ -11,6 +11,8 @@ import type { User, ExpenseItem, ExpenseVerification, ExpenseFileAttachment } fr
 import { computeExpenseBalances } from '../src/utils/expenseCalculations.js';
 import { summarizeDocumentTotals } from '../src/utils/documentTotals.js';
 import { parseDimerExpenseExcel } from './excelImport.js';
+import { signExcelReport, validateExcelReports } from './excelReportValidation.js';
+import { isSameExcel, excelDeclaredTotal } from '../src/utils/excelReports.js';
 import { analyzeDocumentAmount } from './documentAmountAnalyzer.js';
 import { supabase } from './supabase.js';
 import { getDocumentUploadAuthorization, completeExpenseDocument, getExpenseDocument, setManualDocumentAmount, deleteExpenseDocument, signedDocumentUrl, isRefundDocumentId } from './documentService.js';
@@ -997,8 +999,9 @@ export function registerExpenseRoutes(app: Express) {
       };
       const existing = await getVerificationByFolio(folio);
       const existingOriginal = existing?.originalExcelFile;
-      const isDuplicate = Boolean(existingOriginal && existingOriginal.name === savedOriginalExcelFile.name && existingOriginal.size === savedOriginalExcelFile.size);
-      return res.json({ success: true, folio, ...parsed, originalExcelFile: savedOriginalExcelFile, isDuplicate });
+      const isDuplicate = Boolean((existingOriginal && isSameExcel(existingOriginal,savedOriginalExcelFile)) || existing?.excelReports?.some(r => isSameExcel(r.file,savedOriginalExcelFile)));
+      const report = { id: savedOriginalExcelFile.id, file: savedOriginalExcelFile, summary: parsed.excelAuditSummary, startDate: parsed.startDate, endDate: parsed.endDate };
+      return res.json({ success: true, folio, ...parsed, originalExcelFile: savedOriginalExcelFile, isDuplicate, reportProof: signExcelReport(folio,report) });
     } catch (e: any) {
       console.error('[EXPENSE-EXCEL-IMPORT-ERROR]', e);
       return res.status(400).json({ success: false, error: e.message || 'Error al procesar el archivo Excel.' });
@@ -1121,6 +1124,7 @@ export function registerExpenseRoutes(app: Express) {
       if (!privileged && !isOwner(request, user)) return res.status(403).json({ success: false, error: 'No tienes permiso para modificar este expediente' });
       if (request.status !== 'PAGADA' && !(request.status === 'COMPROBADA' && privileged)) return res.status(409).json({ success: false, error: 'El expediente no permite eliminar el reporte Excel en su estado actual.' });
       const existing = await getVerificationByFolio(folio);
+      if (existing?.excelReports?.length) return res.status(409).json({success:false,error:'El Excel histórico se conserva en expedientes multirreporte.'});
       if (!existing?.originalExcelFile) return res.status(404).json({ success: false, error: 'No existe un reporte Excel original en este expediente.' });
       const now = new Date().toISOString();
       const saved = await saveVerification({ ...existing, originalExcelFile: undefined, excelAuditSummary: undefined, updatedAt: now });
@@ -1163,6 +1167,9 @@ export function registerExpenseRoutes(app: Express) {
       // El autosave no necesita sincronizar toda la tabla audit_logs. Solo
       // requiere conocer la última versión de este expediente.
       const existing = await getVerificationByFolioFast(folio, request.id);
+      let excelReports;
+      try { excelReports = validateExcelReports(folio,existing,req.body.excelReports,req.body.excelBaseRevision,items); }
+      catch (error: any) { return res.status(409).json({success:false,error:error.message}); }
       const now = new Date().toISOString();
 
       // Los documentos V2 son datos canónicos del expediente. El navegador puede
@@ -1201,8 +1208,9 @@ export function registerExpenseRoutes(app: Express) {
         status: 'BORRADOR', items, ...totals, notes,
         supportFiles: mergedSupportFiles,
         pendingFiscalXmls: Array.isArray(req.body.pendingFiscalXmls) ? req.body.pendingFiscalXmls : (existing?.pendingFiscalXmls || []),
-        originalExcelFile: Object.prototype.hasOwnProperty.call(req.body, 'originalExcelFile') ? (req.body.originalExcelFile || undefined) : existing?.originalExcelFile,
-        excelAuditSummary: Object.prototype.hasOwnProperty.call(req.body, 'excelAuditSummary') ? (req.body.excelAuditSummary || undefined) : existing?.excelAuditSummary,
+        originalExcelFile: excelReports !== undefined ? existing?.originalExcelFile : (Object.prototype.hasOwnProperty.call(req.body,'originalExcelFile') ? req.body.originalExcelFile || undefined : existing?.originalExcelFile),
+        excelAuditSummary: excelReports !== undefined ? existing?.excelAuditSummary : (Object.prototype.hasOwnProperty.call(req.body,'excelAuditSummary') ? req.body.excelAuditSummary || undefined : existing?.excelAuditSummary),
+        excelReports,
         refund: refund !== undefined ? refund : existing?.refund,
         submittedAt: existing?.submittedAt, updatedAt: now, createdAt: existing?.createdAt || now,
       };
@@ -1279,6 +1287,14 @@ export function registerExpenseRoutes(app: Express) {
         ? req.body.pendingFiscalXmls as ExpenseFileAttachment[]
         : (existing?.pendingFiscalXmls || []);
 
+      let excelReports;
+      try { excelReports = validateExcelReports(folio,existing,req.body.excelReports,req.body.excelBaseRevision,items); }
+      catch (error: any) { return res.status(409).json({success:false,error:error.message}); }
+      if (excelReports?.some(r => !r.archivedAt)) {
+        const declared = excelDeclaredTotal(existing?.excelAuditSummary,excelReports);
+        const registered = items.reduce((sum,i) => sum + Math.round(Number(i.amount)*100),0);
+        if (declared !== null && Math.abs(Math.round(declared*100)-registered)>1) return res.status(400).json({success:false,error:'La suma de los reportes Excel no coincide con las partidas registradas.'});
+      }
       const reconciliationError = validateDocumentReconciliation(items, supportFiles, pendingFiscalXmls);
       if (reconciliationError) return res.status(400).json({ success: false, error: reconciliationError });
 
@@ -1297,8 +1313,9 @@ export function registerExpenseRoutes(app: Express) {
         status: 'ENVIADA', items, ...totals, notes,
         supportFiles,
         pendingFiscalXmls,
-        originalExcelFile: req.body.originalExcelFile || existing?.originalExcelFile,
-        excelAuditSummary: req.body.excelAuditSummary || existing?.excelAuditSummary,
+        originalExcelFile: excelReports !== undefined ? existing?.originalExcelFile : req.body.originalExcelFile || existing?.originalExcelFile,
+        excelAuditSummary: excelReports !== undefined ? existing?.excelAuditSummary : req.body.excelAuditSummary || existing?.excelAuditSummary,
+        excelReports,
         refund: refund !== undefined ? refund : existing?.refund,
         submittedAt: now, updatedAt: now, createdAt: existing?.createdAt || now,
       };
@@ -1389,6 +1406,7 @@ export function registerExpenseRoutes(app: Express) {
         : await findFileById(fileId);
       if (!found) return res.status(404).json({ success: false, error: 'Archivo no encontrado' });
 
+      if (request && found.folio !== request.folio) return res.status(404).json({success:false,error:'Archivo no encontrado en este expediente.'});
       const resolvedRequest = request || await getRequest(found.folio);
       if (!resolvedRequest) return res.status(404).json({ success: false, error: 'Solicitud relacionada no encontrada' });
       if (!userIsAdminOrFinanzas(user) && !isOwner(resolvedRequest, user)) return res.status(403).json({ success: false, error: 'No tienes permiso para consultar este archivo' });

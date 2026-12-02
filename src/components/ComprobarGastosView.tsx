@@ -3076,20 +3076,9 @@ export const ComprobarGastosView: React.FC<ComprobarGastosViewProps> = ({
                 </div>
               )}
 
-              {/* Informative Bank Details */}
-              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-[11px] text-emerald-950 space-y-1">
-                <span className="font-bold block text-emerald-800 uppercase tracking-wider text-[10px]">
-                  Datos Bancarios Oficiales para Reintegro:
-                </span>
-                <div className="grid grid-cols-2 gap-1 text-[11px]">
-                  <div><strong>Banco:</strong> BBVA México</div>
-                  <div><strong>Cuenta:</strong> 0123456789</div>
-                  <div><strong>CLABE:</strong> 012180001234567890</div>
-                  <div><strong>Beneficiario:</strong> Dimer Corporativo</div>
-                </div>
-                <div className="text-[10px] text-emerald-700 pt-0.5">
-                  Concepto obligatorio de transferencia: <code>REINT-{loadedRequest.folio}</code>
-                </div>
+              {/* Concepto de transferencia */}
+              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-[10px] text-emerald-700">
+                Concepto obligatorio de transferencia: <code>REINT-{loadedRequest.folio}</code>
               </div>
 
               {/* Monto y Fecha */}
